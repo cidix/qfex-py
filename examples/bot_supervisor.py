@@ -724,7 +724,26 @@ class Supervisor:
         # 1. reap a finished process
         if self.proc and self.proc.poll() is not None:
             rc = self.proc.returncode
-            if self.draining:
+            if rc == 0 and os.path.exists(LEVERAGE_FAILED_FLAG):
+                os.remove(LEVERAGE_FAILED_FLAG)   # only a clean end clears a report
+                self.flag_reported = False
+            if rc == COUNTER_POSITION_RC:
+                self.leverage_locked = True
+                log.error("%s exited: counter position not closed (rc=%s) — starting no bot "
+                          "until the supervisor is restarted", self.name, rc)
+                notify(f"{self.name} stopped: a counter position could not be closed — close it by "
+                       "hand; no bot starts until the supervisor is restarted.")
+            elif rc == LEVERAGE_NOT_CONFIRMED_RC and self.flag_reported:
+                self.leverage_locked = True   # already reported at the failure, no second notification
+                log.error("%s exited: leverage not confirmed (rc=%s), as reported", self.name, rc)
+            elif rc == LEVERAGE_NOT_CONFIRMED_RC:
+                # restarting would hit the same refusal — also after a drain
+                self.leverage_locked = True
+                log.error("%s exited: leverage not confirmed (rc=%s) — starting no bot "
+                          "until the supervisor is restarted", self.name, rc)
+                notify(f"{self.name} stopped: leverage not confirmed by the exchange — no bot "
+                       "starts until the supervisor is restarted. Check the logs.")
+            elif self.draining:
                 log.info("%s exited after drain (rc=%s)", self.name, rc)
             else:
                 now = time.time()

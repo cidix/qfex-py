@@ -8,7 +8,7 @@ import json
 import time
 from decimal import Decimal
 
-from qfex2.models import BBO, PositionState
+from qfex2.models import BBO, PositionState, Side
 from test_orphan_fix import make_strategy
 
 SYM = "GOLD-USD"
@@ -96,9 +96,10 @@ async def test_streak_kept_when_exchange_stop_is_resting():
     s.stop_loss_order_id = "SL-id"; s.take_profit_order_id = "TP-id"
     s._stop_orders_qty = Decimal("0.01"); s._stop_orders_avg_price = Decimal("4000")
     # what an ACK records per leg (2026-10-27); without it the legs look stale and get renewed
-    s._stop_leg_placed_for = {"stop_loss_order_id": (Decimal("0.01"), Decimal("4000")),
-                              "take_profit_order_id": (Decimal("0.01"), Decimal("4000"))}
-    await s._tick(bbo(3995, 3996))
+    # (the exit direction is part of the record)
+    s._stop_leg_placed_for = {"stop_loss_order_id": (Side.SELL, Decimal("0.01"), Decimal("4000")),
+                              "take_profit_order_id": (Side.SELL, Decimal("0.01"), Decimal("4000"))}
+    await s._tick(bbo(3995, 3996)); await s._wait_work()
     assert t_of(c, "market") == []                            # wick filter still applies
     for _ in range(4):
         await s._tick(bbo(3995, 3996)); await s._wait_work()

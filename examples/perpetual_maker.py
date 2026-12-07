@@ -520,6 +520,9 @@ async def main() -> None:
             strat.trading_enabled.set()
             _start_drain()
         await client.wait_stopped()
+        if strat.exit_code is not None:
+            return strat.exit_code   # e.g. a counter position that could not be closed
+        return 0 if leverage_ok else LEVERAGE_NOT_CONFIRMED_RC
 
 
 if __name__ == "__main__":

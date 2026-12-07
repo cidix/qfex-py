@@ -18,6 +18,7 @@ async def test_broken_book_mark_fair_no_market_close():
     s, c = await make(streak=5)
     s.stop_loss_order_id = "sl"; s.take_profit_order_id = "tp"   # native stops resting
     c.mark_price_by_symbol[SYM] = Decimal("4000.5")
+    c._mark_price_at[SYM] = time.monotonic()   # received now, as by the feed
     for _ in range(8):                                           # streak satisfied many times over
         await s._maybe_bbo_triggered_close(bbo(3920, 4600), True, None, Decimal("0.01"),
                                            Decimal("3996.8"), Decimal("4003.2"))
@@ -28,6 +29,7 @@ async def test_broken_book_but_mark_agrees_still_closes():
     s, c = await make(streak=1)
     s.stop_loss_order_id = "sl"; s.take_profit_order_id = "tp"
     c.mark_price_by_symbol[SYM] = Decimal("3990")                # mark also through the stop
+    c._mark_price_at[SYM] = time.monotonic()   # received now, as by the feed
     ok = await s._maybe_bbo_triggered_close(bbo(3920, 4600), True, None, Decimal("0.01"),
                                             Decimal("3996.8"), Decimal("4003.2"))
     assert ok and len(t_of(c, "market")) == 1, c.events
@@ -47,6 +49,7 @@ async def test_normal_book_fast_move_still_closes():
     s, c = await make(streak=1)
     s.stop_loss_order_id = "sl"; s.take_profit_order_id = "tp"
     c.mark_price_by_symbol[SYM] = Decimal("4000")
+    c._mark_price_at[SYM] = time.monotonic()   # received now, as by the feed
     ok = await s._maybe_bbo_triggered_close(bbo(3990, 3991), True, None, Decimal("0.01"),
                                             Decimal("3996.8"), Decimal("4003.2"))
     assert ok and len(t_of(c, "market")) == 1, c.events
@@ -56,6 +59,7 @@ async def test_short_broken_book_mark_fair_skips():
     s, c = await make(pos="-0.01", streak=1)
     s.stop_loss_order_id = "sl"; s.take_profit_order_id = "tp"
     c.mark_price_by_symbol[SYM] = Decimal("4000")
+    c._mark_price_at[SYM] = time.monotonic()   # received now, as by the feed
     ok = await s._maybe_bbo_triggered_close(bbo(3400, 4080), False, None, Decimal("0.01"),
                                             Decimal("4003.2"), Decimal("3996.8"))
     assert not ok and t_of(c, "market") == []
@@ -65,6 +69,7 @@ async def test_take_profit_not_affected_by_spread_guard():
     s, c = await make(streak=1)
     s.stop_loss_order_id = "sl"; s.take_profit_order_id = "tp"
     c.mark_price_by_symbol[SYM] = Decimal("4000")
+    c._mark_price_at[SYM] = time.monotonic()   # received now, as by the feed
     ok = await s._maybe_bbo_triggered_close(bbo(4010, 4700), True, None, Decimal("0.01"),
                                             Decimal("3996.8"), Decimal("4003.2"))
     assert ok and len(t_of(c, "market")) == 1
