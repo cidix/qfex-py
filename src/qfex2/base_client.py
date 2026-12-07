@@ -2514,6 +2514,12 @@ class _QFEXBaseClient:
         fut = self._client_oid_to_fut.get(client_oid)
         if fut and not fut.done() and is_terminal:
             fut.set_result({"final_order_response": orsp})
+        elif (status == "ACK" and orsp.get("type") == "ALO" and elapsed is None and client_oid
+                and isinstance(order_id, str) and order_id and not (fut and not fut.done())):
+            # an ACK with the order_id of an exit ALO first ACKed without one
+            adopt = getattr(self.strategy, "adopt_late_alo_ack", None)
+            if adopt is not None:
+                adopt(orsp)
 
         if is_terminal and client_oid:
             # Clear both pieces of per-order tracking the instant a

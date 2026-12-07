@@ -116,6 +116,29 @@ async def main() -> None:
         "trigger the take-profit exit (default 0.01 = 1%%)",
     )
     parser.add_argument(
+        "--take-profit-maker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="take-profit as a resting reduce_only ALO order at the "
+        "take-profit price (a maker exit) instead of the native TAKE_PROFIT "
+        "stop and the BBO MARKET close (default: on). "
+        "--no-take-profit-maker restores the native stop plus BBO close. The "
+        "stop-loss is the same either way. See "
+        "PerpetualMarketMakingStrategy._manage_tp_alo.",
+    )
+    parser.add_argument(
+        "--exit-join-best",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="with --take-profit-maker: if the take-profit price is already "
+        "crossed before the exit order rests, exit with a reduce_only ALO "
+        "order at the best price of the own side (SELL at the best ask, BUY "
+        "at the best bid) while that is on the profit side of the entry, "
+        "instead of a MARKET close; the stop-loss MARKET close never "
+        "waits for that order's cancel (default: on). --no-exit-join-best restores the "
+        "MARKET close. See PerpetualMarketMakingStrategy._exit_join.",
+    )
+    parser.add_argument(
         "--bbo-stop-loss-confirm-streak",
         type=int,
         default=1,
@@ -320,16 +343,12 @@ async def main() -> None:
     # send_stop_loss/send_market call) before sending SIGINT/SIGTERM if
     # that's what you want.
     async def _cleanup_and_stop() -> None:
-        # BID/ASK are regular ALO orders (cancel_order()); STOP_LOSS/
-        # TAKE_PROFIT are stop orders in a separate QFEX registry
-        # (cancel_stop_order()) — using cancel_order() for a stop order's
-        # id gets NO_SUCH_ORDER without actually cancelling it.
-        for label, order_id in (
-            ("BID", strat.bid_order_id),
-            ("ASK", strat.ask_order_id),
-        ):
-            if order_id is None:
-                continue
+        # BID/ASK and the maker take-profit (TAKE_PROFIT_ALO) are
+        # regular ALO orders (cancel_order()); STOP_LOSS/TAKE_PROFIT are
+        # stop orders in a separate QFEX registry (cancel_stop_order()) —
+        # using cancel_order() for a stop order's id gets NO_SUCH_ORDER
+        # without actually cancelling it.
+        for label, order_id in strat.resting_alo_orders():
             try:
                 result = await client.cancel_order(order_id, args.symbol)
                 client.log.info(

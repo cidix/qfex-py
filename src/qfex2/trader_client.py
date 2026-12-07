@@ -178,10 +178,16 @@ class QFEXTraderClient(_QFEXBaseClient):
         quantity: Decimal,
         price: Decimal,
         client_order_id: Optional[str] = None,
+        reduce_only: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Sends a resting, post-only (ALO / "Add Liquidity Only") order via the
         trade websocket add_order call, with order_time_in_force=GTC.
+
+        `reduce_only`, when True, is sent with the order: it may only
+        shrink or close the position, never open or flip one — QFEX documents
+        the flag for add_order without restricting it to an order type. None
+        (default) omits the field, as for every quote.
 
         Resolves as soon as the order reaches ACK (accepted, resting on the
         book) or is REJECTED for any reason. Does NOT wait for a fill —
@@ -201,6 +207,7 @@ class QFEXTraderClient(_QFEXBaseClient):
             price=price,
             terminal_statuses=_ALO_TERMINAL_STATUSES,
             client_order_id=client_order_id,
+            reduce_only=reduce_only,
         )
 
     async def cancel_order(
