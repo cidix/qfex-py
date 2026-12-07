@@ -6,6 +6,7 @@ above) while mark stayed fair, and the trade connection was down.
 Run from the repo root:  PYTHONPATH=src:tests python tests/test_broken_book.py
 """
 import asyncio
+import time
 from decimal import Decimal
 
 from test_fast_exit import make, bbo, t_of, SYM

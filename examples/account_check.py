@@ -12,10 +12,13 @@ report is printed and also saved as logs/account_check_<time>.txt:
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sys

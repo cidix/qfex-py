@@ -1,10 +1,12 @@
 import argparse
 import asyncio
+import sys
 import os
 import signal
 from datetime import datetime
 from decimal import Decimal
 
+from qfex2.cli_helpers import decimal_arg, optional_decimal_arg
 from qfex2 import (
     QFEXConfig,
     QFEXTradeError,
@@ -44,13 +46,13 @@ async def main() -> None:
     parser.add_argument(
         "--order-amount",
         required=True,
-        type=Decimal,
+        type=decimal_arg,
         help="order size for both the resting bid and resting ask, and for "
         "the resulting stop-loss/take-profit exit orders",
     )
     parser.add_argument(
         "--bid-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.001"),
         help="fraction below the reference (mid) price to place the bid "
         "(default 0.001 = 0.1%%) — see --underlier-weight "
@@ -58,7 +60,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--ask-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.001"),
         help="fraction above the reference (mid) price to place the ask "
         "(default 0.001 = 0.1%%) — see --underlier-weight "
@@ -66,7 +68,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--underlier-weight",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.8"),
         help="weight on underlier price in the quoting reference price: "
         "mid = underlier_weight*underlier_price + "
@@ -79,7 +81,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--order-refresh-tolerance",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.0002"),
         help="fraction the desired quote price must move, relative to the "
         "currently-resting price, before cancel+replace fires (default "
@@ -88,26 +90,26 @@ async def main() -> None:
     )
     parser.add_argument(
         "--price-ceiling",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="if set, never place a bid above this price (default: no ceiling)",
     )
     parser.add_argument(
         "--price-floor",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="if set, never place an ask below this price (default: no floor)",
     )
     parser.add_argument(
         "--stop-loss-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.01"),
         help="fraction beyond entry price, in the adverse direction, to "
         "trigger the stop-loss exit (default 0.01 = 1%%)",
     )
     parser.add_argument(
         "--take-profit-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.01"),
         help="fraction beyond entry price, in the favorable direction, to "
         "trigger the take-profit exit (default 0.01 = 1%%)",
@@ -131,7 +133,7 @@ async def main() -> None:
     # repeated here, so the calibrated values live in exactly one place.
     parser.add_argument(
         "--quote-pause-spread",
-        type=Decimal,
+        type=optional_decimal_arg,
         default=Decimal("0.002"),
         help="pause quoting when the BBO spread, as a fraction of mid, stays "
         "above this for --quote-pause-spread-bad-ticks consecutive ticks "
@@ -154,7 +156,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--quote-resume-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.0012"),
         help="the spread gate clears the first tick the spread is back "
         "strictly below this (default %(default)s). Must be "

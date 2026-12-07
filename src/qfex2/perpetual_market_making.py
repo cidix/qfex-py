@@ -68,6 +68,7 @@ Differences from Hummingbot:
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import json
 import time
@@ -348,6 +349,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
 
         # --- Quoting-mode state (position == 0) ---
         self.bid_order_id: Optional[str] = None
+        # client_order_ids of quote placements still awaiting their
+        # answer, and those of them already filled completely meanwhile
+        self._pending_quote_coids: set = set()
+        self._filled_pending_quote_coids: set = set()
         self.ask_order_id: Optional[str] = None
         self.bid_price: Optional[Decimal] = None
         self.ask_price: Optional[Decimal] = None
@@ -373,12 +378,13 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         self._stop_leg_placed_for: Dict[str, Tuple[Decimal, Decimal]] = {}
         # Consecutive cancel_stop_order failure count, keyed by
         # stop_order_id — see _cancel_stop_orders_if_any /
-        # _note_stop_cancel_failure. Only ever holds entries for orders
-        # CURRENTLY being retried; cleared (popped) on either a successful
-        # cancel or a forced give-up past
-        # self.client.cfg.max_stop_cancel_failures, so this never
-        # accumulates entries for orders no longer relevant.
+        # _note_stop_cancel_failure. Popped once the order is confirmed
+        # gone. At self.client.cfg.max_stop_cancel_failures the order
+        # stays tracked (it may still rest) and is not retried further.
         self._stop_cancel_failures: Dict[str, int] = {}
+        # same bound for quote (ALO) cancels, keyed by order_id.
+        self._quote_cancel_failures: Dict[str, int] = {}
+        self._alo_cancels_in_flight: set = set()   # order ids whose cancel runs now
         # Monotonic timestamp of the most recent send_stop_loss/
         # send_take_profit ATTEMPT for this leg — set on every attempt
         # (success, reject, or timeout). Used only for logging/
@@ -446,6 +452,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # In the default pause mode this is never set; see _pause_reason
         # below for that mode's state.
         self._price_feed_circuit_breaker_tripped = False
+        self._breaker_task: Optional[asyncio.Task] = None   # hard-stop shutdown, own task
 
         # --- Pause-mode state (cfg.breaker_hard_stop=False, the default) ---
         # Which cause put quoting on hold ("mark_price",
@@ -459,7 +466,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # while paused, toward cfg.breaker_resume_healthy_ticks.
         self._pause_healthy_ticks = 0
         # time.monotonic() deadline before which the order-error breaker
-        # counts as still active — set/re-armed by on_fill when the
+        # counts as still active — set/re-armed by on_order_result when the
         # failure streak reaches order_error_streak_required (see
         # cfg.order_error_pause_cooldown_s for why this is time-based
         # rather than clearing on the first healthy response).
@@ -494,7 +501,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # self.cfg, matching how mark_price/underlier_price/one_sided_
         # book's thresholds are all accessed via self.client.cfg too).
         # Tracks CONSECUTIVE genuine-failure terminal order responses
-        # seen via on_fill, regardless of which specific order/action
+        # seen via on_order_result, regardless of which specific order/action
         # they belong to — deliberately not scoped to one
         # client_order_id, since the 2026-08-13/14 incident this is
         # built from involved a RETRY LOOP generating a fresh
@@ -502,7 +509,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # per-client_order_id counter would never accumulate past 1 for
         # any single id and would miss the pattern entirely. Reset to 0
         # by ACK/FILLED; CANCELLED is neutral (neither resets nor
-        # increments) — see on_fill's status-handling comment for why,
+        # increments) — see on_order_result's status-handling comment for why,
         # including the 2026-08-20 false-positive this was added to
         # avoid repeating. Also reset to 0 by _update_pause_state when a
         # pause caused by this breaker ends.
@@ -556,10 +563,19 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # cancelling the leftover quotes no longer blocks exit management —
         # see _cancel_quotes_in_background.
         self._bg_quote_cancel: Optional[asyncio.Task] = None
+        # the order work of a tick (placing, cancelling, renewing quotes,
+        # native stops, the exit ALO, the excess trim) runs as this one task —
+        # one at a time, never awaited by a tick; see _start_work.
+        self._work_task: Optional[asyncio.Task] = None
+        self._stops_cancel_due = False   # see _run_work
+        self._reconnects = 0   # count of trade reconnects, see on_trade_reconnected
+        self._stops_rechecked = 0   # the reconnect whose native stops were re-checked
 
     # ---------- Callback entry point ----------
 
     async def on_bbo(self, bbo: BBO) -> None:
+        if bbo.symbol != self.symbol:   # only our own symbol
+            return
         self.log_bbo(bbo)
 
         if not self.trading_enabled.is_set():
@@ -634,6 +650,8 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             self.client.log.exception("pnl ledger write failed (trading unaffected)")
 
     async def on_fill(self, fill: Dict[str, Any]) -> None:
+        if fill.get("symbol") != self.symbol:   # only our own symbol
+            return
         self.log_fill(fill)
         self._record_taker_fill(fill)
         self._note_quote_fill(fill)
@@ -645,6 +663,11 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # from live state each tick is preferred over maintaining
         # fill-driven state transitions in parallel.
 
+    async def on_order_result(self, orsp: Dict[str, Any]) -> None:
+        """Terminal answer to one of this client's own placements, rejections
+        included (called by base_client for placements only, never for
+        cancels). Before, the streak was fed from on_fill, which only ever
+        saw real fills, so a rejected placement never reached it."""
         # Non-price circuit breaker — see
         # self.client.cfg.order_error_streak_required in config.py for
         # the incident this is built from and why it's tracked
@@ -677,26 +700,34 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         #     2026-08-13/14 and 2026-08-20/22 incidents, both real
         #     INVALID_QUANTITY/ServerError rejections of legitimate
         #     requests).
-        if self._price_feed_circuit_breaker_tripped:
-            return
-        status = fill["order_response"].get("status")
+        if self._price_feed_circuit_breaker_tripped or orsp.get("symbol") != self.symbol:
+            return   # only our own symbol
+        status = orsp.get("status")
         if status in ("ACK", "FILLED"):
             self._order_error_streak = 0
-        elif status == "CANCELLED":
+        elif status in ("CANCELLED", "CANCELLED_STP"):
             pass  # neutral — see status-handling comment above
         else:
             self._order_error_streak += 1
             self.client.log.warning(
-                "on_fill saw failure status=%s (client_order_id=%s) "
+                "placement answer status=%s (client_order_id=%s) "
                 "— order_error_streak now %d/%d",
                 status,
-                fill["order_response"].get("client_order_id"),
+                orsp.get("client_order_id"),
                 self._order_error_streak,
                 self.client.cfg.order_error_streak_required,
             )
             if self._order_error_streak >= self.client.cfg.order_error_streak_required:
                 if self.cfg.breaker_hard_stop:
-                    await self._handle_order_error_streak_broken()
+                    # this hook runs inside the trade receive loop,
+                    # and the shutdown waits for answers only that loop can
+                    # deliver — so it runs as its own task. The flag is set
+                    # here already, so no later answer starts a second one.
+                    self._price_feed_circuit_breaker_tripped = True
+                    self._breaker_task = asyncio.create_task(
+                        self._handle_order_error_streak_broken(),
+                        name="order_error_breaker_shutdown",
+                    )
                 else:
                     # Pause mode: arm (or re-arm, if failures keep
                     # coming) the cooldown. The next tick sees it via
@@ -739,6 +770,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             try:
                 result = await self.client.cancel_stop_order(order_id)
                 outcome = result["final_order_response"].get("status")
+                gone = cancel_outcome_is_gone(result)
             except asyncio.TimeoutError:
                 log.error(
                     "%s order_id=%s: re-check after reconnect timed out — state "
@@ -750,8 +782,18 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 continue
             except QFEXTradeError as e:
                 outcome = "rejected:%s" % e.err.get("error_code")
+                gone = cancel_outcome_is_gone(error=e)
             except ValueError:
                 # a cancel for this id is already in flight — it will resolve on its own
+                continue
+            if not gone:
+                log.error(
+                    "%s order_id=%s: re-check after reconnect answered %s — it "
+                    "may still be resting, so it stays tracked (not re-placing, "
+                    "to avoid a duplicate)",
+                    label, order_id, outcome,
+                )
+                self._note_stop_cancel_failure(label, order_id, id_attr, price_attr)
                 continue
             log.warning(
                 "%s order_id=%s re-checked after reconnect (%s) — it is gone "
@@ -783,8 +825,15 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         take_profit_order_id, whichever matches) immediately, so
         _cancel_stop_orders_if_any never wastes attempts on a dead id. If
         `order_id` matches neither, it's not one this instance is
-        tracking — ignored at DEBUG.
+        tracking — ignored at DEBUG. So is a resolution whose symbol is not
+        this strategy's: tracking stays until a cancel confirms it gone.
         """
+        if orsp.get("symbol") != self.symbol:
+            self.client.log.debug(
+                "on_stop_order_resolved for order_id=%s with symbol=%s (not %s) — ignoring",
+                order_id, orsp.get("symbol"), self.symbol,
+            )
+            return
         if order_id == self.stop_loss_order_id:
             label, order_attr, price_attr = "STOP_LOSS", "stop_loss_order_id", "stop_loss_trigger_price"
         elif order_id == self.take_profit_order_id:
@@ -806,6 +855,96 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         )
         setattr(self, order_attr, None)
         setattr(self, price_attr, None)
+        self._stop_cancel_failures.pop(order_id, None)
+
+    async def on_order_gone(self, order_id: str, orsp: Dict[str, Any]) -> None:
+        """A gone answer (CANCELLED, CANCELLED_STP, NO_SUCH_ORDER,
+        CANNOT_MODIFY_NO_SUCH_ORDER) that nobody waits for any more clears a
+        tracked quote or stop at any time, also after the cancel retry
+        limit. Matched by order_id; an answer naming another symbol is ignored."""
+        symbol = orsp.get("symbol")
+        if symbol is not None and symbol != self.symbol:
+            return
+        for label, id_attr, price_attr, failures in (
+            ("BID", "bid_order_id", "bid_price", self._quote_cancel_failures),
+            ("ASK", "ask_order_id", "ask_price", self._quote_cancel_failures),
+            ("TAKE_PROFIT_ALO", "tp_alo_order_id", "tp_alo_price", self._quote_cancel_failures),
+            ("STOP_LOSS", "stop_loss_order_id", "stop_loss_trigger_price", self._stop_cancel_failures),
+            ("TAKE_PROFIT", "take_profit_order_id", "take_profit_trigger_price", self._stop_cancel_failures),
+        ):
+            if getattr(self, id_attr) != order_id:
+                continue
+            self.client.log.warning(
+                "%s order_id=%s answered %s with no cancel waiting for it — "
+                "it is gone, clearing local tracking",
+                label, order_id, orsp.get("status"),
+            )
+            setattr(self, id_attr, None)
+            setattr(self, price_attr, None)
+            failures.pop(order_id, None)
+            return
+
+    def adopt_late_stop_ack(self, orsp: Dict[str, Any]) -> bool:
+        """
+        Called by base_client for a STOP_LOSS/TAKE_PROFIT ACK that
+        arrived after its placement timed out locally. Takes the order over
+        as that leg's resting order if it is the leg's latest attempt and
+        the leg has no resting order; returns False otherwise, and the
+        client then cancels it. Either way there is never a second stop
+        for the same leg. A taken-over leg sized for an older position is
+        renewed by the next tick like any other stale leg.
+        """
+        if orsp.get("symbol") != self.symbol:
+            return False
+        coid = orsp.get("client_order_id")
+        for label, id_attr, price_attr, coid_attr in (
+            ("STOP_LOSS", "stop_loss_order_id", "stop_loss_trigger_price", "_stop_loss_last_client_oid"),
+            ("TAKE_PROFIT", "take_profit_order_id", "take_profit_trigger_price", "_take_profit_last_client_oid"),
+        ):
+            attempt = self._stop_attempt_for.get(id_attr)
+            if not coid or coid != getattr(self, coid_attr) or attempt is None or attempt[0] != coid:
+                continue
+            if getattr(self, id_attr) is not None:
+                return False
+            _, side, qty, trigger, avg = attempt
+            setattr(self, id_attr, orsp.get("order_id"))
+            setattr(self, price_attr, trigger)
+            self._stop_leg_placed_for[id_attr] = (side, qty, avg)
+            self.client.log.warning(
+                "%s order_id=%s ACKed after its placement timed out — "
+                "taking it over as the resting %s (trigger=%s qty=%s)",
+                label, orsp.get("order_id"), label, trigger, qty,
+            )
+            return True
+        return False
+
+    def adopt_late_alo_ack(self, orsp: Dict[str, Any]) -> bool:
+        """
+        Maker-exit case E (see _manage_tp_alo): called by base_client for an ALO ACK that arrived after
+        its placement timed out or was aborted locally. Takes the order over
+        as the resting exit ALO if it is the latest exit attempt and no exit
+        ALO rests; returns False otherwise (every quote, and an exit that is
+        not the latest attempt), and the client then cancels it. Either way
+        there is never a second exit ALO and never an untracked one: one
+        taken over for a position that has changed or closed meanwhile is
+        cancelled by the next tick like any other stale exit ALO.
+        """
+        if orsp.get("symbol") != self.symbol:
+            return False
+        attempt, coid, order_id = self._tp_alo_attempt, orsp.get("client_order_id"), orsp.get("order_id")
+        if attempt is None or not coid or coid != attempt[0]:
+            return False
+        if not isinstance(order_id, str) or not order_id or self.tp_alo_order_id is not None:
+            return False
+        _, side, qty, price, avg = attempt
+        self._tp_alo_id_missing = None   # its id is known now
+        self.tp_alo_order_id, self.tp_alo_price = order_id, price
+        self._tp_alo_for, self._tp_alo_remaining = (side, avg), qty
+        self.client.log.warning(
+            "TAKE_PROFIT_ALO order_id=%s ACKed after its placement timed out — "
+            "taking it over as the resting exit (px=%s qty=%s)", order_id, price, qty,
+        )
+        return True
 
     # ---------- Tick ----------
 
@@ -831,7 +970,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         by either other check since there was no midpoint to compare
         against; that cause is evaluated in on_bbo/_on_one_sided_tick, not
         here, since a one-sided tick never reaches _tick); and the
-        non-price order-error streak (see on_fill).
+        non-price order-error streak (see on_order_result).
 
         Response, DEFAULT (cfg.breaker_hard_stop=False): PAUSE NEW QUOTES
         ONLY. While any cause is active (and for
@@ -874,7 +1013,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         self._update_spread_gate(bbo)
         reason = self._active_breaker_reason()
         if reason is not None and self.cfg.breaker_hard_stop:
-            await self._handle_price_feed_broken(reason)
+            self._handle_price_feed_broken(reason)
             return
         if reason is None and self._spread_gate_active:
             reason = "wide_spread"
@@ -890,19 +1029,9 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 # place nothing until the position_response arrives.
                 self._cancel_quotes_in_background()
                 return
-            await self._await_bg_quote_cancel()
-            # Flat: not managing anything — if a stop/take-profit order is
-            # still resting from a position that has since closed (e.g.
-            # the OTHER side just filled fully and closed us out), cancel
-            # the leftover leg. QFEX does not do this for you.
-            await self._cancel_stop_orders_if_any()
-            if paused or self.draining:
-                # Circuit breaker active (or cooling down): pull any
-                # resting quotes and do not place new ones. Runs every
-                # paused tick; a no-op once nothing is resting.
-                await self._cancel_quotes_if_any()
-                return
-            await self._quote(bbo)
+            # the flat work waits for answers of the exchange, so it runs
+            # as its own task; a position opening meanwhile is checked at once
+            self._start_work(self._flat_work, bbo, paused)
         else:
             # Holding a position: Hummingbot does not quote fresh maker
             # orders while a position is open — mirrored here. Cancel any
@@ -917,8 +1046,74 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             self._cancel_quotes_in_background()
             if self._exit_guard_active(position.position):
                 return
-            await self._trim_excess_position(position.position)
             await self._manage_position(bbo, position.position, position.average_price)
+
+    def _start_work(self, fn: Callable[..., Any], *args: Any) -> bool:
+        """Runs fn(*args) as the strategy's one order-work task unless the
+        previous work is still running (then nothing; the next tick decides
+        anew from live state). A tick never waits for it, so the stop-loss
+        check on the next BBO is never held up by an answer of the exchange.
+        True if started."""
+        running = self._work_task
+        if running is not None and not running.done():
+            return False
+        self._work_task = asyncio.create_task(self._run_work(fn, *args), name="strategy_order_work")
+        return True
+
+    async def _run_work(self, fn: Callable[..., Any], *args: Any) -> None:
+        await self._run_logged(fn, *args)
+        # a cancel of the native stops asked for while this work ran
+        # (a filled close) runs right after it, never skipped
+        if self._stops_cancel_due:
+            self._stops_cancel_due = False
+            await self._run_logged(self._cancel_stop_orders_if_any)
+
+    async def _run_logged(self, fn: Callable[..., Any], *args: Any) -> None:
+        try:
+            await fn(*args)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.client.log.exception("order work %s failed for %s", getattr(fn, "__name__", fn), self.symbol)
+
+    async def _wait_work(self) -> None:
+        """Waits until no order work runs (never called from a tick)."""
+        running = self._work_task
+        while running is not None and not running.done():
+            await asyncio.gather(asyncio.shield(running), return_exceptions=True)
+            running = self._work_task
+
+    async def _flat_work(self, bbo: BBO, paused: bool) -> None:
+        """The flat branch's order work (its own task, see _start_work)."""
+        await self._await_bg_quote_cancel()
+        # Flat: not managing anything — if a stop/take-profit order is
+        # still resting from a position that has since closed (e.g.
+        # the OTHER side just filled fully and closed us out), cancel
+        # the leftover leg. QFEX does not do this for you.
+        await self._cancel_stop_orders_if_any()
+        # maker-exit cases B/C/E (see _manage_tp_alo): an exit ALO of the closed position is cancelled,
+        # and its cancel confirmed, before any new quote — as is an exit
+        # placement whose answer is still open (it is taken over when it
+        # arrives, then cancelled here).
+        # The cancel runs as its own task: a tick never waits for an answer
+        # of the exchange, so no later BBO (a stop-loss trigger) is lost.
+        if self._tp_alo_id_missing is not None:
+            await self._find_tp_alo_by_coid()   # its order_id first, then cancelled
+            return
+        if self.tp_alo_order_id is not None:
+            self._cancel_tp_alo_in_background()
+            return
+        if self._tp_alo_outstanding():
+            return
+        # an unknown balance pulls resting quotes too, not only new ones
+        if paused or self.draining or self._mark_gate_active or not self.client.is_balance_known():
+            # Circuit breaker active (or cooling down), draining, or the
+            # mark gate closed: pull any resting quotes and do not
+            # place new ones. Runs every such tick; a no-op once nothing
+            # is resting.
+            await self._cancel_quotes_if_any()
+            return
+        await self._quote(bbo)
 
     def _cancel_quotes_in_background(self) -> None:
         if self.bid_order_id is None and self.ask_order_id is None:
@@ -938,9 +1133,25 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
     async def drain_cancel_quotes(self) -> None:
         """Cancel resting quotes from outside the BBO callback (used while
         draining, in case no BBO tick arrives to do it)."""
-        async with self.guard_reentrant() as acquired:
-            if acquired:
-                await self._cancel_quotes_if_any()
+        # as order work, never holding the tick lock — a tick (a stop-loss
+        # check) is never skipped while these cancels wait for answers
+        if self._start_work(self._drain_cancels):
+            await self._wait_work()
+
+    async def _drain_cancels(self) -> None:
+        await self._cancel_quotes_if_any()
+        if (self.client.is_position_known(self.symbol)
+                and self.client.get_position(self.symbol).position == 0):
+            await self._cancel_tp_alo_if_any()   # maker-exit case F: flat, so it goes like the quotes
+
+    def resting_alo_orders(self) -> list:
+        """(label, order_id) of every regular (ALO) order this strategy tracks:
+        the quotes and the maker take-profit — what a shutdown cancels
+        with cancel_order. Stop orders live in a separate registry."""
+        return [(label, oid) for label, oid in (
+            ("BID", self.bid_order_id), ("ASK", self.ask_order_id),
+            ("TAKE_PROFIT_ALO", self.tp_alo_order_id),
+        ) if oid is not None]
 
     EXIT_GUARD_S = 3.0
 
@@ -951,7 +1162,9 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         position we now expect, and forget the quote if it filled completely."""
         try:
             oid = fill.get("order_id")
-            if oid is None or oid not in (self.bid_order_id, self.ask_order_id):
+            coid = fill.get("client_order_id")
+            pending = coid is not None and coid in self._pending_quote_coids   # fill before the ACK returned
+            if not pending and (oid is None or oid not in (self.bid_order_id, self.ask_order_id)):
                 return
             orsp = fill["order_response"]
             delta = Decimal(str(fill["filled_qty_delta"]))
@@ -964,12 +1177,15 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 self._fill_fence_base = exch
             self._fill_fence_pos = base + signed
             self._fill_fence_until = time.monotonic() + self.FILL_FENCE_S
-            rem = orsp.get("quantity_remaining")
-            if rem is not None and Decimal(str(rem)) <= 0:
+            rem = _finite_decimal(orsp.get("quantity_remaining"))
+            if rem is not None and rem <= 0 and pending:
+                self._filled_pending_quote_coids.add(coid)
+            elif rem is not None and rem <= 0:
                 if oid == self.bid_order_id:
                     self.bid_order_id, self.bid_price = None, None
                 else:
                     self.ask_order_id, self.ask_price = None, None
+                self._quote_cancel_failures.pop(oid, None)   # a filled quote is gone
             self.client.log.info(
                 "fill fence: quote %s filled %s, expecting position %s (exchange still shows %s) "
                 "— no new quotes until it matches", oid, signed, self._fill_fence_pos, exch)
@@ -1084,10 +1300,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             if not acquired:
                 return
             if self.cfg.breaker_hard_stop:
-                await self._handle_price_feed_broken(reason)
+                self._handle_price_feed_broken(reason)
                 return
             if self._update_pause_state(reason):
-                await self._cancel_quotes_if_any()
+                self._start_work(self._cancel_quotes_if_any)   # never awaited in a tick
 
     # ---------- Circuit-breaker pause state ----------
 
@@ -1148,7 +1364,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
 
         underlier_price is skipped when mid_price_underlier_weight == 0 —
         see _tick's docstring. order_error_streak is time-based, not
-        state-derived: active until the cooldown armed by on_fill has
+        state-derived: active until the cooldown armed by on_order_result has
         elapsed (see PerpetualMarketMakingConfig.order_error_pause_
         cooldown_s for why).
         """
@@ -1353,7 +1569,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 streak_required,
             )
 
-    async def _handle_price_feed_broken(self, reason: str) -> None:
+    def _handle_price_feed_broken(self, reason: str) -> None:
         """
         HARD-STOP MODE ONLY (cfg.breaker_hard_stop=True) — the default
         pause mode never calls this; see _update_pause_state.
@@ -1390,12 +1606,15 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         """
         self._price_feed_circuit_breaker_tripped = True
         self._log_price_feed_broken(reason)
-        await self._execute_emergency_shutdown()
+        # called from a tick, which never waits for the exchange — the
+        # shutdown runs as its own task (like the order-error breaker)
+        self._breaker_task = asyncio.create_task(
+            self._execute_emergency_shutdown(), name="price_feed_breaker_shutdown")
 
     async def _handle_order_error_streak_broken(self) -> None:
         """
         HARD-STOP MODE ONLY (cfg.breaker_hard_stop=True) — in the default
-        pause mode on_fill arms _order_error_paused_until instead.
+        pause mode on_order_result arms _order_error_paused_until instead.
 
         Sibling to _handle_price_feed_broken, for a fundamentally
         different failure signature: this fires when QFEX itself is
@@ -1420,14 +1639,14 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         Also sets _price_feed_circuit_breaker_tripped (despite the name)
         so this remains a one-shot breaker sharing the same "already
         tripped, ignore everything else" gate as the price-feed causes —
-        on_bbo/on_fill both check this single flag; a second, separately-
+        on_bbo/on_order_result both check this single flag; a second, separately-
         named flag here would mean the two breakers could never see each
         other's trip state and could double-fire concurrently.
         """
         self._price_feed_circuit_breaker_tripped = True
         self.client.log.critical(
             "NON-PRICE CIRCUIT BREAKER TRIPPED for %s: %d consecutive "
-            "order-failure responses (see on_fill's warning logs "
+            "order-failure responses (see on_order_result's warning logs "
             "immediately above for each one) — cancelling all orders, "
             "force-closing any open position, and stopping. This will "
             "NOT auto-recover; investigate and restart manually.",
@@ -1468,22 +1687,8 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
            this fired, not something this strategy attempts itself.
         """
         # Step 1: cancel everything resting, best-effort.
-        try:
-            await self._cancel_quotes_if_any()
-        except Exception:
-            self.client.log.exception(
-                "circuit breaker: failed to cancel resting quotes for %s "
-                "— continuing to position close regardless",
-                self.symbol,
-            )
-        try:
-            await self._cancel_stop_orders_if_any()
-        except Exception:
-            self.client.log.exception(
-                "circuit breaker: failed to cancel resting stop orders "
-                "for %s — continuing to position close regardless",
-                self.symbol,
-            )
+        # the cancels run beside the MARKET close, which never waits for them
+        cancels = asyncio.create_task(self._emergency_cancels(), name="emergency_cancels")
 
         # Step 2: force-close via reduce_only MARKET order, if a position
         # is actually open. Re-read position fresh right before each
@@ -1568,11 +1773,32 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 max_attempts,
             )
 
+        await asyncio.gather(cancels, return_exceptions=True)
         # Step 3: hard stop, unconditionally.
         self.client.log.critical(
             "circuit breaker: stopping %s client now.", self.symbol
         )
         self.client.stop()
+
+    async def _emergency_cancels(self) -> None:
+        """Step 1 of _execute_emergency_shutdown, beside the close."""
+        try:
+            await self._cancel_quotes_if_any()
+        except Exception:
+            self.client.log.exception(
+                "circuit breaker: failed to cancel resting quotes for %s "
+                "— continuing to position close regardless",
+                self.symbol,
+            )
+        try:
+            await self._cancel_stop_orders_if_any()
+            await self._cancel_tp_alo_if_any()   # the maker exit
+        except Exception:
+            self.client.log.exception(
+                "circuit breaker: failed to cancel resting stop orders "
+                "for %s — continuing to position close regardless",
+                self.symbol,
+            )
 
     # ---------- Quoting mode ----------
 
@@ -1851,6 +2077,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 side=side,
                 quantity=self.cfg.order_amount,
                 price=price,
+                client_order_id=coid,
             )
         except asyncio.TimeoutError:
             self.client.log.error("%s placement timed out waiting for ACK/REJECT", label)
@@ -1872,6 +2099,13 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 e,
                 e.err.get("error_code"),
             )
+            return
+        finally:
+            self._pending_quote_coids.discard(coid)
+            filled_meanwhile = coid in self._filled_pending_quote_coids
+            self._filled_pending_quote_coids.discard(coid)   # on every exit path
+        if filled_meanwhile:
+            self.client.log.info("%s filled completely before its ACK was handled — not resting", label)
             return
 
         orsp = result["final_order_response"]
@@ -1901,6 +2135,18 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         order_id = getattr(self, order_id_attr)
         if order_id is None:
             return "CANCELLED"
+        if self._quote_cancel_failures.get(order_id, 0) >= self.client.cfg.max_stop_cancel_failures:
+            return None   # retries used up; stays tracked (logged once at CRITICAL)
+        if order_id in self._alo_cancels_in_flight:
+            return None   # this id's cancel already runs (tick or order work); it resolves on its own
+        self._alo_cancels_in_flight.add(order_id)
+        try:
+            return await self._cancel_alo_once(label, order_id, order_id_attr, price_attr)
+        finally:
+            self._alo_cancels_in_flight.discard(order_id)
+
+    async def _cancel_alo_once(self, label: str, order_id: str, order_id_attr: str,
+                               price_attr: str) -> Optional[str]:
         try:
             result = await self.client.cancel_order(order_id, self.symbol)
             status = result["final_order_response"].get("status")
@@ -1910,6 +2156,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 order_id,
                 status,
             )
+            if not cancel_outcome_is_gone(result):
+                # REJECTED, RATE_LIMITED, ... — the order may still rest.
+                self._note_quote_cancel_failure(label, order_id)
+                return None
         except asyncio.TimeoutError:
             self.client.log.error(
                 "%s cancel_order timed out for order_id=%s — it may still "
@@ -1919,6 +2169,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 label,
                 order_id,
             )
+            self._note_quote_cancel_failure(label, order_id)
             return None
         except QFEXTradeError as e:
             # Already-safe before this except existed too (the bare
@@ -1938,12 +2189,17 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 e,
                 e.err.get("error_code"),
             )
-            return None
+            if not cancel_outcome_is_gone(error=e):
+                self._note_quote_cancel_failure(label, order_id)
+                return None
+            status = e.err.get("error_code")
         except Exception:
             self.client.log.exception(
                 "%s cancel_order failed for order_id=%s", label, order_id
             )
+            self._note_quote_cancel_failure(label, order_id)
             return None
+        self._quote_cancel_failures.pop(order_id, None)
         setattr(self, order_id_attr, None)
         setattr(self, price_attr, None)
         return status
@@ -2482,6 +2738,12 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             return
         setattr(self, suppressed_trigger_attr, None)
 
+        # a late ACK of the previous attempt may have been taken
+        # over since the tick chose to place this leg — checked here, with
+        # no await between this check and recording the new attempt.
+        if getattr(self, order_id_attr) is not None:
+            return
+
         client_oid = secrets.token_hex(16)
         setattr(self, last_attempt_at_attr, time.monotonic())
         setattr(self, last_client_oid_attr, client_oid)
@@ -2494,7 +2756,14 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 client_order_id=client_oid,
             )
             orsp = result["final_order_response"]
-            if orsp.get("status") == "ACK":
+            if orsp.get("status") == "ACK" and getattr(self, order_id_attr) not in (None, orsp.get("order_id")):
+                # a taken-over order is never overwritten; this one goes.
+                self.client.log.warning(
+                    "%s order_id=%s ACKed while the leg already rests as %s — cancelling it",
+                    label, orsp.get("order_id"), getattr(self, order_id_attr),
+                )
+                self.client._schedule_orphan_cancel(orsp.get("order_id"), self.symbol, client_oid, stop=True)
+            elif orsp.get("status") == "ACK":
                 setattr(self, order_id_attr, orsp.get("order_id"))
                 setattr(self, trigger_price_attr, trigger_price)
                 self._stop_leg_placed_for[order_id_attr] = (exit_qty, average_price)
@@ -2598,12 +2867,11 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         orders.
 
         Bounded retry: self._stop_cancel_failures[order_id] counts
-        consecutive cancel failures (any cause) for that order_id, reset
-        on success. After self.client.cfg.max_stop_cancel_failures,
-        gives up: clears local tracking so the retry loop stops, and
-        logs at ERROR that this is a forced abandonment, not a confirmed
-        cancellation — the order may still be resting on QFEX's side;
-        verify manually.
+        consecutive cancel failures (any answer other than a gone status,
+        a gone status) for that order_id, popped once confirmed gone. After
+        self.client.cfg.max_stop_cancel_failures it is not retried here
+        any more and stays tracked — it may still be resting — while one
+        final verification runs (see _note_stop_cancel_failure).
         """
         for label, order_id_attr, price_attr in (
             ("STOP_LOSS", "stop_loss_order_id", "stop_loss_trigger_price"),
@@ -2612,6 +2880,8 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             order_id = getattr(self, order_id_attr)
             if order_id is None:
                 continue
+            if self._stop_cancel_failures.get(order_id, 0) >= self.client.cfg.max_stop_cancel_failures:
+                continue   # retries used up; stays tracked, verification pending
             try:
                 result = await self.client.cancel_stop_order(order_id)
                 self.client.log.info(
@@ -2620,8 +2890,16 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                     order_id,
                     result["final_order_response"].get("status"),
                 )
+                if not cancel_outcome_is_gone(result):
+                    self._note_stop_cancel_failure(label, order_id, order_id_attr, price_attr)
+                    continue
                 self._stop_cancel_failures.pop(order_id, None)
-            except (asyncio.TimeoutError, QFEXTradeError):
+            except QFEXTradeError as e:
+                if not cancel_outcome_is_gone(error=e):
+                    self._note_stop_cancel_failure(label, order_id, order_id_attr, price_attr)
+                    continue
+                self._stop_cancel_failures.pop(order_id, None)
+            except asyncio.TimeoutError:
                 # Expected failure modes (a slow/unresponsive cancel, or a
                 # rejection like NO_SUCH_ORDER for an order that already
                 # resolved) — no per-attempt log here; _note_stop_cancel_
@@ -2640,8 +2918,9 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 )
                 self._note_stop_cancel_failure(label, order_id, order_id_attr, price_attr)
                 continue
-            setattr(self, order_id_attr, None)
-            setattr(self, price_attr, None)
+            if getattr(self, order_id_attr) == order_id:   # not a leg taken over meanwhile
+                setattr(self, order_id_attr, None)
+                setattr(self, price_attr, None)
         self._stop_orders_qty = None
         self._stop_orders_avg_price = None
         # Also clear attempt tracking — a fresh placement for a new
@@ -2671,10 +2950,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
     ) -> None:
         """
         Increments the consecutive-failure counter for `order_id`. At
-        self.client.cfg.max_stop_cancel_failures, gives up: clears local
-        tracking so _cancel_stop_orders_if_any stops retrying, and logs
-        at ERROR that this is a forced abandonment, not a confirmed
-        cancellation. Also schedules one final, uncounted verification
+        self.client.cfg.max_stop_cancel_failures, stops retrying: the
+        order stays tracked (it may still be resting, so dropping it
+        could leave two stops for one leg), and logs at ERROR. Also
+        schedules one final, uncounted verification
         attempt (see _verify_stop_cancel_after_giving_up) as a background
         task — fire-and-forget, since this method itself is synchronous
         and called from inside the normal tick path, which shouldn't
@@ -2685,22 +2964,19 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         if count < self.client.cfg.max_stop_cancel_failures:
             return
 
+        if count > self.client.cfg.max_stop_cancel_failures:
+            return   # verification already scheduled
         self.client.log.error(
-            "%s: giving up on cancelling order_id=%s after %d consecutive "
-            "failed cancel attempts — clearing local tracking so this "
-            "strategy stops retrying. Scheduling one final verification "
-            "attempt in %.1fs; if that also fails, QFEX has NOT confirmed "
-            "this order is actually cancelled and it should be checked "
-            "manually (QFEX's UI, or another cancel_stop_order call by "
-            "hand).",
+            "%s: stopping retries for order_id=%s after %d consecutive "
+            "cancel attempts without a confirmed cancel — it stays tracked "
+            "(it may still be resting). Scheduling one final verification "
+            "attempt in %.1fs; if that also fails, check it manually "
+            "(QFEX's UI, or another cancel_stop_order call by hand).",
             label,
             order_id,
             count,
             self.client.cfg.stop_cancel_verify_delay_s,
         )
-        setattr(self, order_id_attr, None)
-        setattr(self, price_attr, None)
-        self._stop_cancel_failures.pop(order_id, None)
         asyncio.create_task(
             self._verify_stop_cancel_after_giving_up(label, order_id)
         )
@@ -2729,10 +3005,9 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         Every outcome is logged distinctly and at CRITICAL — this is a
         genuinely last check; if it also fails, the order's status truly
         is unknown and manual verification is the only remaining option:
-          - CANCELLED or NO_SUCH_ORDER: confirms the order is gone (the
-            original cancel almost certainly succeeded despite never
-            confirming it before now, or it had already resolved some
-            other way) — logged as a resolved outcome, not an error.
+          - a gone status (CANCEL_GONE_STATUSES): confirms the order
+            is gone — local tracking is cleared now, logged as a resolved
+            outcome, not an error.
           - Any other terminal status, or another failure/exception:
             logged plainly as still unconfirmed — this does NOT retry
             again or re-enter the normal retry path; one verification
@@ -2742,7 +3017,8 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         try:
             result = await self.client.cancel_stop_order(order_id)
             status = result["final_order_response"].get("status")
-            if status in ("CANCELLED", "NO_SUCH_ORDER"):
+            if cancel_outcome_is_gone(result):
+                self._forget_stop_order(order_id)
                 self.client.log.critical(
                     "%s: post-give-up verification for order_id=%s "
                     "succeeded (status=%s) — this order is confirmed "
@@ -2762,6 +3038,15 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                     order_id,
                     status,
                 )
+        except QFEXTradeError as e:
+            if cancel_outcome_is_gone(error=e):
+                self._forget_stop_order(order_id)
+                return
+            self.client.log.critical(
+                "%s: post-give-up verification for order_id=%s rejected "
+                "(%s) — VERIFY MANUALLY on QFEX whether this order is still "
+                "resting.", label, order_id, e,
+            )
         except Exception:
             self.client.log.exception(
                 "%s: post-give-up verification for order_id=%s also "
@@ -2770,6 +3055,17 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 label,
                 order_id,
             )
+
+    def _forget_stop_order(self, order_id: str) -> None:
+        """Clears local tracking of a stop order confirmed gone."""
+        self._stop_cancel_failures.pop(order_id, None)
+        for id_attr, price_attr in (
+            ("stop_loss_order_id", "stop_loss_trigger_price"),
+            ("take_profit_order_id", "take_profit_trigger_price"),
+        ):
+            if getattr(self, id_attr) == order_id:
+                setattr(self, id_attr, None)
+                setattr(self, price_attr, None)
 
 
 async def drain_until_flat(

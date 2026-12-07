@@ -65,14 +65,12 @@ _ALO_REJECT_STATUSES = (
 # fill/reject outcome, or STOP_LOSS/TAKE_PROFIT, which also resolve on
 # ACK but are tracked/cancelled through a separate mechanism (see
 # cancel_stop_order).
-_ALO_TERMINAL_STATUSES = ("ACK",) + _ALO_REJECT_STATUSES
 
 # IOC/MARKET orders resolve immediately (fill-or-die, or fill-or-reject
 # for MARKET) by definition — never wait for ACK the way a resting ALO
 # order does. FILLED-with-zero-remaining is handled separately,
 # unconditionally, in _QFEXBaseClient._handle_order_response.
-_FILL_OR_REJECT_TERMINAL_STATUSES = (
-    "CANCELLED",
+_FILL_OR_REJECT_STATUSES = (
     "REJECTED",
     "NO_SUCH_ORDER",
     "INVALID_ORDER_TYPE",
@@ -154,7 +152,17 @@ _STOP_REJECT_STATUSES = (
     # already recovers correctly on its own regardless.
     "INVALID_QUANTITY",
 )
-_STOP_TERMINAL_STATUSES = ("ACK",) + _STOP_REJECT_STATUSES
+
+# one common reject list for every order type — each rejection code
+# above was found live on one type, but QFEX can send any of them for any
+# add_order, and a code missing from a type's list made that wait run into
+# the full timeout instead of resolving at once.
+_REJECT_STATUSES = tuple(dict.fromkeys(
+    _ALO_REJECT_STATUSES + _FILL_OR_REJECT_STATUSES + _STOP_REJECT_STATUSES
+))
+_ALO_TERMINAL_STATUSES = ("ACK",) + _REJECT_STATUSES
+_FILL_OR_REJECT_TERMINAL_STATUSES = ("CANCELLED",) + _REJECT_STATUSES
+_STOP_TERMINAL_STATUSES = ("ACK",) + _REJECT_STATUSES
 
 
 class QFEXTraderClient(_QFEXBaseClient):

@@ -19,9 +19,29 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-from typing import Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Optional, Tuple
 
 from .base_client import QFEXTradeError, _QFEXBaseClient
+
+
+def decimal_arg(text: str) -> Decimal:
+    """argparse type for a decimal argument: a finite number, else the normal
+    argparse error — plain type=Decimal raised a traceback instead."""
+    try:
+        d = Decimal(text)
+    except (InvalidOperation, ValueError, TypeError):
+        d = None
+    if d is None or not d.is_finite():
+        raise argparse.ArgumentTypeError(f"not a finite decimal number: {text!r}")
+    return d
+
+
+def optional_decimal_arg(text: str) -> Optional[Decimal]:
+    """Like decimal_arg, but 'none' (any case) means None: the feature is off."""
+    if text.strip().lower() == "none":
+        return None
+    return decimal_arg(text)
 
 
 def resolve_credentials(

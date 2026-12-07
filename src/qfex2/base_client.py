@@ -1,13 +1,15 @@
 import asyncio
+import collections
 import hashlib
 import hmac
 import json
 import logging
 import random
+import re
 import secrets
 import time
-from decimal import Decimal
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Any, Deque, Dict, List, Optional, Protocol, Tuple
 
 import websockets
 from websockets.asyncio.client import ClientConnection
@@ -50,27 +52,38 @@ class _TimeBoundedSet:
     proactively sweep on a timer, only on access/insert).
     `max_size`: hard cap; insert() evicts the oldest entry first if
     exceeded, regardless of whether it's expired by age yet.
+
+    An entry can carry a value (insert(key, value) / value(key)), and
+    eviction is O(1): a re-insert moves the key to the end, so the first
+    key in the dict is always the oldest.
     """
 
     def __init__(self, retention_s: float, max_size: int):
         self._retention_s = retention_s
         self._max_size = max_size
-        self._data: Dict[str, float] = {}
+        self._data: Dict[str, Tuple[float, Any]] = {}
 
-    def insert(self, key: str) -> None:
-        """Records `key` as seen now, evicting the oldest entry if over max_size."""
-        self._data[key] = time.monotonic()
-        if len(self._data) > self._max_size:
-            oldest_key = min(self._data, key=self._data.get)
-            self._data.pop(oldest_key, None)
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def insert(self, key: str, value: Any = None) -> None:
+        """Records `key` (with `value`) as seen now, evicting the oldest entry if over max_size."""
+        self._data.pop(key, None)
+        self._data[key] = (time.monotonic(), value)
+        while len(self._data) > self._max_size:
+            self._data.pop(next(iter(self._data)))
 
     def peek(self, key: str) -> Optional[float]:
         """Returns seconds since `key` was inserted, or None if absent/expired."""
-        inserted_at = self._data.get(key)
-        if inserted_at is None:
+        entry = self._data.get(key)
+        if entry is None:
             return None
-        elapsed = time.monotonic() - inserted_at
+        elapsed = time.monotonic() - entry[0]
         return elapsed if elapsed <= self._retention_s else None
+
+    def value(self, key: str) -> Any:
+        """The value stored with `key`, or None if absent/expired."""
+        return self._data[key][1] if self.peek(key) is not None else None
 
     def pop(self, key: str) -> Optional[float]:
         """Like peek(), but also removes `key` so a second call returns None."""
@@ -124,6 +137,24 @@ _CANCEL_TERMINAL_STATUSES = (
     "CANNOT_MODIFY_NO_SUCH_ORDER",
     "REJECTED",
 )
+
+# the only cancel outcomes that mean "this order is gone". Anything
+# else (REJECTED, RATE_LIMITED, a ServerError err envelope, a timeout)
+# leaves the order possibly still resting, so callers keep tracking it.
+CANCEL_GONE_STATUSES = frozenset(
+    {"CANCELLED", "CANCELLED_STP", "NO_SUCH_ORDER", "CANNOT_MODIFY_NO_SUCH_ORDER"}
+)
+
+
+def cancel_outcome_is_gone(result: Optional[Dict[str, Any]] = None,
+                           error: Optional["QFEXTradeError"] = None) -> bool:
+    """True only for a cancel answer in CANCEL_GONE_STATUSES (an order_response
+    status, or the error_code of an {"err": ...} envelope)."""
+    if error is not None:
+        return error.err.get("error_code") in CANCEL_GONE_STATUSES
+    status = ((result or {}).get("final_order_response") or {}).get("status")
+    return status in CANCEL_GONE_STATUSES
+
 
 # Statuses for which quantity/quantity_remaining reflect a REAL, known
 # order state on QFEX's book — worth diffing for the fill-delta
@@ -200,6 +231,14 @@ _MAX_RESOLVED_STOP_ORDER_MEMORY = _DEFAULT_TRACKING_SET_MAX_SIZE
 # order_outstanding_backstop_margin_s to stay safe even if either is set
 # unusually large — the clamp is the actual guarantee, not a specific
 # numeric relationship between these constants and those config fields.
+# per-order state that must outlive a timeout-style answer — the fill
+# state of finished orders, (order_id, trade_id) pairs already counted,
+# terminal statuses of placements — is kept a day, at most 10k entries each.
+_ORDER_STATE_RETENTION_S = 24 * 3600.0
+_MAX_ORDER_STATE_MEMORY = 10_000
+_SEEN_TRADE_RETENTION_S = _ORDER_STATE_RETENTION_S
+_MAX_SEEN_TRADE_MEMORY = _MAX_ORDER_STATE_MEMORY
+
 _ORDER_OUTSTANDING_RETENTION_S = _DEFAULT_TRACKING_SET_RETENTION_S
 _MAX_OUTSTANDING_OID_MEMORY = _DEFAULT_TRACKING_SET_MAX_SIZE
 
@@ -366,8 +405,25 @@ class _QFEXBaseClient:
 
         # Trade WS order tracking
         # QFEX OrderStatus docs: FILLED can be partial, so we compute deltas using quantity_remaining.
-        self._order_last_remaining: Dict[str, Decimal] = {}  # order_id -> last quantity_remaining
+        # order_id -> last quantity_remaining of an OPEN order (kept until it
+        # finishes — a stop can rest for days); a finished order's last
+        # remaining moves to the bounded store below
+        self._order_last_remaining: Dict[str, Decimal] = {}
+        self._finished_order_remaining = _TimeBoundedSet(
+            retention_s=_ORDER_STATE_RETENTION_S,
+            max_size=_MAX_ORDER_STATE_MEMORY,
+        )
+        self._seen_trades = _TimeBoundedSet(   # "<order_id>:<trade_id>" already counted
+            retention_s=_SEEN_TRADE_RETENTION_S,
+            max_size=_MAX_SEEN_TRADE_MEMORY,
+        )
         self._client_oid_to_fut: Dict[str, asyncio.Future] = {}
+        # client_order_id -> quantity of a placement this session sent,
+        # the known starting point of its first order_response (popped once used)
+        self._placed_qty = _TimeBoundedSet(
+            retention_s=_ORDER_STATE_RETENTION_S,
+            max_size=_MAX_ORDER_STATE_MEMORY,
+        )
 
         # Per-in-flight-order terminal-status set, keyed by client_order_id.
         # "Terminal" means different things for different order flavors —
@@ -383,7 +439,11 @@ class _QFEXBaseClient:
         # correctly juggle both order flavors on the same connection — each
         # in-flight order carries its own rule, rather than the class
         # carring one rule for everything it sends.
-        self._client_oid_terminal_statuses: Dict[str, Tuple[str, ...]] = {}
+        # bounded — a placement that never gets an answer no longer stays forever
+        self._client_oid_terminal_statuses = _TimeBoundedSet(
+            retention_s=_ORDER_STATE_RETENTION_S,
+            max_size=_MAX_ORDER_STATE_MEMORY,
+        )
 
         # client_order_id -> send time, for every order awaiting a
         # terminal order_response — inserted in _send_order_and_wait()
@@ -858,8 +918,8 @@ class _QFEXBaseClient:
                 "params": {"symbol": symbol, "leverage": leverage},
             }
 
-            await self._enqueue_trade(msg)
             try:
+                await self._enqueue_trade(msg)   # inside: a failed enqueue clears too
                 result = await asyncio.wait_for(
                     fut, timeout=self.cfg.order_update_timeout_s
                 )
@@ -901,10 +961,14 @@ class _QFEXBaseClient:
         is what lets one class correctly place both resting and immediate
         order types on the same connection.
 
-        Raises ValueError on a client_order_id collision or unknown
-        symbol, asyncio.TimeoutError on timeout, or QFEXTradeError if
+        Raises ValueError on a client_order_id collision, unknown symbol
+        or an unusable quantity/price (before anything is sent or
+        registered), asyncio.TimeoutError on timeout, or QFEXTradeError if
         QFEX rejects the order via the {"err": {...}} envelope.
         """
+        _check_order_number("quantity", quantity)
+        if order_type != "MARKET":   # MARKET sends a placeholder price 0; every other type needs one
+            _check_order_number("price", price)
         if symbol not in self.cfg.symbol_list:
             raise ValueError(f"symbol {symbol} not in configured symbol_list")
 
@@ -914,7 +978,8 @@ class _QFEXBaseClient:
 
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._client_oid_to_fut[client_oid] = fut
-        self._client_oid_terminal_statuses[client_oid] = terminal_statuses
+        self._client_oid_terminal_statuses.insert(client_oid, terminal_statuses)
+        self._placed_qty.insert(client_oid, quantity)
         # Tracked from send time, not from the eventual outcome — see
         # is_order_outstanding() / _outstanding_client_oids' docstring in
         # __init__. Cleared in _handle_order_response (normal path) or
@@ -943,7 +1008,15 @@ class _QFEXBaseClient:
 
         msg = {"type": "add_order", "params": params}
 
-        await self._enqueue_trade(msg)
+        try:
+            await self._enqueue_trade(msg)
+        except BaseException:
+            # never sent — remove every entry made for it above
+            self._client_oid_to_fut.pop(client_oid, None)
+            self._client_oid_terminal_statuses.pop(client_oid)
+            self._outstanding_client_oids.pop(client_oid)
+            self._placed_qty.pop(client_oid)
+            raise
         try:
             result = await asyncio.wait_for(
                 fut, timeout=self.cfg.order_update_timeout_s
@@ -951,11 +1024,12 @@ class _QFEXBaseClient:
             if "error" in result:
                 raise QFEXTradeError(result["error"])
             return result
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError):
             # Record the abandonment: QFEX may still be processing this
             # request and respond after we've given up waiting — this is
             # what lets _handle_order_response recognize a late response
-            # and log it, rather than silently absorbing it.
+            # and log it, rather than silently absorbing it. A cancelled
+            # wait is the same abandonment as a timeout.
             self._recently_timed_out_oids.insert(client_oid)
             raise
         finally:
@@ -1050,8 +1124,8 @@ class _QFEXBaseClient:
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._cancel_oid_to_fut[key] = fut
 
-        await self._enqueue_trade(msg)
         try:
+            await self._enqueue_trade(msg)   # inside: a failed enqueue clears too
             result = await asyncio.wait_for(
                 fut, timeout=self.cfg.order_update_timeout_s
             )
@@ -1061,53 +1135,64 @@ class _QFEXBaseClient:
         finally:
             self._cancel_oid_to_fut.pop(key, None)
 
-    def _schedule_orphan_cancel(self, order_id: str, symbol: str, client_oid: str) -> None:
+    def _schedule_orphan_cancel(
+        self, order_id: str, symbol: str, client_oid: str, stop: bool = False
+    ) -> None:
         """
         Fire-and-forget cancel of an orphaned resting order (see step 0 of
         _handle_order_response). Must NOT be awaited inline there: the
         cancel's own response is processed by the same receive loop that
         is currently running _handle_order_response, so awaiting it
-        would deadlock until the cancel times out.
+        would deadlock until the cancel times out. `stop` selects
+        cancel_stop_order for a STOP_LOSS/TAKE_PROFIT (separate registry).
         """
         self.log.warning(
-            "late ACK for ALO client_order_id=%s — the caller already gave "
+            "late ACK for %s client_order_id=%s — the caller already gave "
             "up on it, so nothing tracks this resting order. Cancelling "
             "order_id=%s so it cannot fill unmanaged.",
+            "stop order" if stop else "ALO",
             client_oid,
             order_id,
         )
         task = asyncio.create_task(
-            self._cancel_orphan(order_id, symbol), name=f"orphan_cancel_{order_id[:8]}"
+            self._cancel_orphan(order_id, symbol, stop=stop),
+            name=f"orphan_cancel_{order_id[:8]}",
         )
         self._orphan_cancel_tasks.add(task)
         task.add_done_callback(self._orphan_cancel_tasks.discard)
 
-    async def _cancel_orphan(self, order_id: str, symbol: str, attempts: int = 3) -> None:
+    async def _cancel_orphan(
+        self, order_id: str, symbol: str, attempts: int = 3, stop: bool = False
+    ) -> None:
         for attempt in range(1, attempts + 1):
             try:
-                result = await self._send_cancel_and_wait(order_id, symbol)
+                if stop:
+                    result = await self._send_stop_cancel_and_wait(order_id)
+                else:
+                    result = await self._send_cancel_and_wait(order_id, symbol)
                 status = (result.get("final_order_response") or {}).get("status")
                 self.log.warning(
-                    "orphan ALO order_id=%s cancel attempt %d/%d: status=%s",
+                    "orphan order_id=%s cancel attempt %d/%d: status=%s",
                     order_id, attempt, attempts, status,
                 )
-                return
+                if cancel_outcome_is_gone(result):
+                    return
             except QFEXTradeError as e:
-                # NO_SUCH_ORDER etc.: the order is already gone (filled or
-                # cancelled) — nothing left to cancel.
                 self.log.warning(
-                    "orphan ALO order_id=%s cancel rejected (%s) — treating "
-                    "as already gone", order_id, e,
+                    "orphan order_id=%s cancel attempt %d/%d rejected (%s)",
+                    order_id, attempt, attempts, e,
                 )
-                return
+                if cancel_outcome_is_gone(error=e):
+                    return
             except Exception as e:  # timeout, cancel already in flight, ...
                 self.log.error(
                     "orphan ALO order_id=%s cancel attempt %d/%d failed: %r",
                     order_id, attempt, attempts, e,
                 )
+            if attempt < attempts:
                 await asyncio.sleep(1.0)
         self.log.critical(
-            "could NOT confirm cancel of orphan ALO order_id=%s after %d "
+            "could NOT confirm cancel of orphan order_id=%s after %d "
             "attempts — check the QFEX UI and cancel it manually",
             order_id, attempts,
         )
@@ -1651,6 +1736,9 @@ class _QFEXBaseClient:
         self.log.debug("trade received: %s", _redact_for_log(msg))
         # Errors envelope
         if "err" in msg:
+            if not isinstance(msg["err"], dict):
+                self.log.warning("trade message err is not an object — dropped")
+                return
             await self._handle_trade_error(msg["err"])
             return
 
@@ -1663,7 +1751,19 @@ class _QFEXBaseClient:
             return
 
         if "order_response" in msg:
-            await self._handle_order_response(msg["order_response"])
+            o = msg["order_response"]
+            if not any(isinstance(o.get(k), str) and o.get(k) for k in ("order_id", "client_order_id")):
+                self.log.warning("order_response without order_id and client_order_id — dropped")
+                return
+            await self._handle_order_response(o)
+            return
+
+        if "user_leverage_response" in msg:
+            self._handle_user_leverage(msg["user_leverage_response"])
+            return
+
+        if "all_orders_response" in msg:
+            self._handle_all_orders(msg["all_orders_response"])
             return
 
         if "ack" in msg:
@@ -1684,7 +1784,10 @@ class _QFEXBaseClient:
             # Matched on incoming_message.type, not just "ack" presence,
             # since other commands can be acked this way too — only
             # resolve the leverage future for an ack actually about it.
-            incoming = msg["ack"].get("incoming_message", {})
+            incoming = msg["ack"].get("incoming_message") if isinstance(msg["ack"], dict) else None
+            if not isinstance(incoming, dict):
+                self.log.warning("trade message ack without a readable incoming_message — dropped")
+                return
             incoming_type = incoming.get("type")
             if incoming_type == "set_user_leverage":
                 if self._leverage_fut is not None and not self._leverage_fut.done():
@@ -1840,17 +1943,22 @@ class _QFEXBaseClient:
             # needs to clear this — see is_order_outstanding).
             if client_oid:
                 self._outstanding_client_oids.pop(client_oid)
-        elif incoming_type == "cancel_order":
-            order_id = params.get("order_id")
-            fut = self._cancel_oid_to_fut.get(order_id) if order_id else None
+                if self._client_oid_terminal_statuses.pop(client_oid) is not None:
+                    await self._notify_order_result({
+                        "status": code or "ERROR",
+                        "client_order_id": client_oid,
+                        "symbol": params.get("symbol"),
+                    })
+        elif incoming_type in ("cancel_order", "cancel_stop_order"):
+            order_id = params.get("order_id" if incoming_type == "cancel_order" else "stop_order_id")
+            fut = self._cancel_oid_to_fut.get(order_id) if isinstance(order_id, str) else None
             if fut and not fut.done():
                 fut.set_result({"error": err})
                 resolved = True
-        elif incoming_type == "cancel_stop_order":
-            stop_order_id = params.get("stop_order_id")
-            fut = self._cancel_oid_to_fut.get(stop_order_id) if stop_order_id else None
-            if fut and not fut.done():
-                fut.set_result({"error": err})
+            elif isinstance(order_id, str) and order_id and code in CANCEL_GONE_STATUSES:
+                # a late gone answer still clears the order.
+                await self._notify_order_gone(
+                    order_id, {"order_id": order_id, "status": code, "symbol": params.get("symbol")})
                 resolved = True
         elif incoming_type == "set_user_leverage":
             if self._leverage_fut is not None and not self._leverage_fut.done():
@@ -1864,11 +1972,9 @@ class _QFEXBaseClient:
                 "already logged above",
                 incoming_type,
             )
-
-        # If we rate-limit, slow down a bit — unchanged from before this
-        # fix, still applies regardless of whether a future was resolved.
-        if code == "RateLimited":
-            await asyncio.sleep(0.25 + random.random() * 0.5)
+        # RateLimited no longer sleeps here — this runs in the receive
+        # loop, and fills and position reports behind it must not wait. The
+        # sender retries in its own task (the next tick), never in the receive loop.
 
     async def _handle_order_response(self, orsp: Dict[str, Any]) -> None:
         """
@@ -1924,12 +2030,25 @@ class _QFEXBaseClient:
             # tripling the position to 3x order_amount. Cancel it now.
             if (
                 status == "ACK"
-                and orsp.get("type") == "ALO"
                 and isinstance(order_id, str)
                 and order_id
                 and isinstance(symbol, str)
             ):
-                self._schedule_orphan_cancel(order_id, symbol, client_oid)
+                otype = orsp.get("type")
+                if otype == "ALO":
+                    # the strategy may take a late exit ALO over as the
+                    # take-profit it was meant to be; every other late ALO
+                    # is cancelled as before.
+                    adopt = getattr(self.strategy, "adopt_late_alo_ack", None)
+                    if adopt is None or not adopt(orsp):
+                        self._schedule_orphan_cancel(order_id, symbol, client_oid)
+                elif otype in ("STOP_LOSS", "TAKE_PROFIT"):
+                    # a late stop is either taken over by the strategy as
+                    # the leg it was meant to be, or cancelled — never left
+                    # resting next to a replacement.
+                    adopt = getattr(self.strategy, "adopt_late_stop_ack", None)
+                    if adopt is None or not adopt(orsp):
+                        self._schedule_orphan_cancel(order_id, symbol, client_oid, stop=True)
 
         # 1. Detect fill delta for this order_id — only for a status that
         # reflects a REAL order state (see _FILL_TRACKABLE_STATUSES). A
@@ -1942,10 +2061,44 @@ class _QFEXBaseClient:
         # also left untouched in that case, so a genuine future response
         # for this order_id still compares against the last REAL
         # remaining seen, not a poisoned zero from a templated reject.
-        if isinstance(order_id, str) and order_id and status in _FILL_TRACKABLE_STATUSES:
-            last_rem = self._order_last_remaining.get(order_id, qty)
-            # filled = qty - remaining, so delta fill = last_remaining - remaining
-            filled_qty_delta = last_rem - remaining
+        trade_id = orsp.get("trade_id")
+        trade_key = f"{order_id}:{trade_id}" if trade_id is not None else None
+        if trade_key is not None and self._seen_trades.peek(trade_key) is not None:
+            # this trade was already counted — a duplicate/replay changes nothing
+            self.log.debug("order_response for already counted trade %s ignored for fills", trade_key)
+        elif isinstance(order_id, str) and order_id and status in _FILL_TRACKABLE_STATUSES:
+            prev = self._order_last_remaining.get(order_id)
+            finished_before = prev is None and self._finished_order_remaining.peek(order_id) is not None
+            if finished_before:
+                prev = self._finished_order_remaining.value(order_id)
+            # the previous remaining is the last one seen, or for the
+            # first answer to our own placement its quantity — never the
+            # quantity of an order whose state is unknown (forgotten after
+            # the retention bound, or never placed by this session).
+            placed = None
+            if prev is None and not finished_before and isinstance(client_oid, str) and client_oid:
+                placed = self._placed_qty.value(client_oid)
+            last_rem = prev if prev is not None else placed
+            if remaining is not None and last_rem is None:
+                self.log.warning(
+                    "order_response for order_id=%s status=%s: previous remaining "
+                    "unknown (not placed by this session, or forgotten) — no fill "
+                    "counted, remaining=%s kept as the new starting point",
+                    order_id, status, remaining,
+                )
+                filled_qty_delta = Decimal("0")
+            elif remaining is None or last_rem is None:
+                # without a known remaining (or a known starting
+                # quantity) no fill can be computed — skip, never guess.
+                self.log.warning(
+                    "order_response for order_id=%s status=%s without a usable "
+                    "quantity/quantity_remaining — fill not computed",
+                    order_id, status,
+                )
+                filled_qty_delta = Decimal("0")
+            else:
+                # filled = qty - remaining, so delta fill = last_remaining - remaining
+                filled_qty_delta = last_rem - remaining
             if filled_qty_delta > 0:
                 fill_payload = {
                     "order_response": orsp,
@@ -1955,8 +2108,26 @@ class _QFEXBaseClient:
                     "client_order_id": client_oid,
                     "order_id": order_id,
                 }
+                if trade_key is not None:
+                    self._seen_trades.insert(trade_key)
                 await self.strategy.on_fill(fill_payload)
-            self._order_last_remaining[order_id] = remaining
+            if remaining is not None:
+                if placed is not None:
+                    self._placed_qty.pop(client_oid)
+                # remaining only ever decreases — a late/replayed answer
+                # with a higher remaining must not re-open a counted fill
+                new_rem = remaining if prev is None else min(prev, remaining)
+                finished = (
+                    finished_before or new_rem == 0
+                    or status in ("CANCELLED", "CANCELLED_STP")
+                    or (status == "FILLED" and trade_id is None)   # triggered stop (1b)
+                )
+                if finished:
+                    # finished — kept in the bounded store, never back to open
+                    self._order_last_remaining.pop(order_id, None)
+                    self._finished_order_remaining.insert(order_id, new_rem)
+                else:
+                    self._order_last_remaining[order_id] = new_rem
 
         # 1b/1c below are independent of fill-delta tracking above — they
         # key off `status` directly, not off the trackable-status gate,
@@ -2007,7 +2178,7 @@ class _QFEXBaseClient:
         # that method's finally block for why _client_oid_terminal_
         # statuses survives past a local timeout specifically to make
         # this possible.
-        terminal_statuses = self._client_oid_terminal_statuses.get(client_oid, ())
+        terminal_statuses = self._client_oid_terminal_statuses.value(client_oid) or ()
         is_terminal = status in terminal_statuses
         if status == "FILLED" and remaining == 0:
             is_terminal = True
@@ -2022,13 +2193,42 @@ class _QFEXBaseClient:
             # the FILLED rule) — this is what lets is_order_outstanding()
             # flip to False right away rather than only at the backstop.
             self._outstanding_client_oids.pop(client_oid)
-            self._client_oid_terminal_statuses.pop(client_oid, None)
+            was_placement = self._client_oid_terminal_statuses.pop(client_oid) is not None
+            # every terminal answer to one of our placements (not to a
+            # cancel) reaches the strategy, rejections included.
+            if was_placement:
+                await self._notify_order_result(orsp)
 
         # 3. Resolve a pending cancel_order() future, keyed by order_id.
-        if isinstance(order_id, str) and order_id in self._cancel_oid_to_fut:
-            cancel_fut = self._cancel_oid_to_fut[order_id]
-            if not cancel_fut.done() and status in _CANCEL_TERMINAL_STATUSES:
-                cancel_fut.set_result({"final_order_response": orsp})
+        cancel_fut = self._cancel_oid_to_fut.get(order_id) if isinstance(order_id, str) else None
+        if cancel_fut is not None and not cancel_fut.done() and status in _CANCEL_TERMINAL_STATUSES:
+            cancel_fut.set_result({"final_order_response": orsp})
+        elif isinstance(order_id, str) and order_id and status in CANCEL_GONE_STATUSES:
+            # nobody waits for this answer any more (late, or not
+            # asked for) — it still means the order is gone.
+            await self._notify_order_gone(order_id, orsp)
+
+    async def _notify_order_gone(self, order_id: str, orsp: Dict[str, Any]) -> None:
+        """Hands a gone answer nobody waits for to strategy.on_order_gone
+        (optional hook). Never raises into the receive loop."""
+        hook = getattr(self.strategy, "on_order_gone", None)
+        if hook is None:
+            return
+        try:
+            await hook(order_id, orsp)
+        except Exception:
+            self.log.exception("strategy.on_order_gone failed")
+
+    async def _notify_order_result(self, orsp: Dict[str, Any]) -> None:
+        """Hands the terminal answer to a placement to strategy.on_order_result
+        (optional hook). Never raises into the receive loop."""
+        hook = getattr(self.strategy, "on_order_result", None)
+        if hook is None:
+            return
+        try:
+            await hook(orsp)
+        except Exception:
+            self.log.exception("strategy.on_order_result failed")
 
     async def _safe_close(self, ws: Optional[ClientConnection]) -> None:
         if ws is None:
