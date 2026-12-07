@@ -34,7 +34,8 @@ class QFEXTradeError(Exception):
 
     def __init__(self, err: Dict[str, Any]):
         self.err = err
-        super().__init__(err.get("message") or err.get("error_code") or str(err))
+        # the fallback text may be logged — never with an echoed secret in it
+        super().__init__(err.get("message") or err.get("error_code") or str(_redact_for_log(err)))
 
 
 class _TimeBoundedSet:
@@ -280,7 +281,8 @@ _MAX_OUTSTANDING_OID_MEMORY = _DEFAULT_TRACKING_SET_MAX_SIZE
 # Key names redacted anywhere they appear, at any nesting depth, by
 # _redact_for_log — not just in the one outbound auth-message shape this
 # was originally scoped to. Case-sensitive exact match on the dict key,
-# not a substring search. secret_key/public_key are QFEX API credentials;
+# not a substring search. secret_key/public_key are QFEX API credentials
+# (api_key is the public key as the trade URL carries it);
 # nonce/unix_ts/signature are the derived, signed auth payload described
 # in _build_auth_message.
 _REDACTED_LOG_KEYS = frozenset(
@@ -341,10 +343,14 @@ def _redact_for_log(msg: Any) -> Any:
     than something that depends on every call site, and every future
     message shape QFEX might send, getting it right by convention.
 
-    public_key is deliberately NOT redacted — it already appears in
-    plaintext in the connection URL (_trade_url) and is useful for
-    confirming which account a log line belongs to.
+    The public key is redacted too (as public_key, and as api_key in
+    the trade URL), and a str is searched for the same names — see
+    _REDACTED_TEXT. It identifies the account; no log needs it.
     """
+    if isinstance(msg, str):
+        for pattern, repl in _REDACTED_TEXT:
+            msg = pattern.sub(repl, msg)
+        return msg
     if isinstance(msg, dict):
         return {
             key: ("<redacted>" if key in _REDACTED_LOG_KEYS else _redact_for_log(value))
@@ -1873,7 +1879,7 @@ class _QFEXBaseClient:
 
     async def _trade_session(self) -> None:
         url = self._trade_url()
-        self.log.info("connecting trade: %s", url)
+        self.log.info("connecting trade: %s", _redact_for_log(url))   # api_key is the public key
         async with websockets.connect(
             url,
             open_timeout=self.cfg.connect_timeout_s,
@@ -2240,10 +2246,10 @@ class _QFEXBaseClient:
                 "handled this order's resolution. err=%s",
                 already_resolved_stop_order_id,
                 already_resolved_elapsed,
-                err,
+                _redact_for_log(err),
             )
         else:
-            self.log.error("trade error: %s", err)
+            self.log.error("trade error: %s", _redact_for_log(err))
 
         resolved = False
         if incoming_type == "add_order":
@@ -2347,7 +2353,7 @@ class _QFEXBaseClient:
                 self.cfg.order_update_timeout_s,
                 order_id,
                 status,
-                orsp,
+                _redact_for_log(orsp),
             )
             # A late ACK for a resting ALO order is an ORPHAN: the caller
             # (e.g. the strategy's _place_quote) already gave up waiting,

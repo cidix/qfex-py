@@ -112,7 +112,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from .base_client import QFEXTradeError
+from .base_client import QFEXTradeError, _finite_decimal, _redact_for_log, cancel_outcome_is_gone
 from .trader_client import QFEXTraderClient
 from .models import BBO, Side
 from .strategy import TraderStrategy
@@ -2558,7 +2558,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             # active_order_id_attr as None so the NEXT tick tries again at
             # a fresh price, rather than retrying in a loop within this
             # tick.
-            self.client.log.warning("%s not resting: status=%s resp=%s", label, status, orsp)
+            self.client.log.warning("%s not resting: status=%s resp=%s", label, status, _redact_for_log(orsp))
 
     async def _cancel_side(self, side: Side) -> Optional[str]:
         order_id_attr = "bid_order_id" if side == Side.BUY else "ask_order_id"
@@ -3341,7 +3341,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                 label,
                 self.symbol,
                 orsp.get("status"),
-                orsp,
+                _redact_for_log(orsp),
             )
             return False
 
@@ -3637,7 +3637,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
                     )
             else:
                 self.client.log.warning(
-                    "%s not resting: status=%s resp=%s", label, orsp.get("status"), orsp
+                    "%s not resting: status=%s resp=%s", label, orsp.get("status"), _redact_for_log(orsp)
                 )
         except asyncio.TimeoutError:
             self.client.log.error(
