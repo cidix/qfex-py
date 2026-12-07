@@ -32,7 +32,61 @@ from qfex2.perpetual_market_making import (
 # once a position opens.
 
 
-async def main() -> None:
+def make_stop_signal_handler(client, symbol, start_drain, cleanup_and_stop):
+    """
+    Handler for SIGINT/SIGTERM. With an open (or unknown) position the
+    first signal goes the drain way — no new quotes, the stop-loss and
+    take-profit stay in place until the position is flat, then the bot
+    exits. A second signal stops at once (cancels everything, with the
+    usual warning that a position may still be open). Flat, the first
+    signal stops at once, as before.
+    """
+    signals = []
+
+    def on_signal() -> None:
+        signals.append(1)
+        # a filled quote whose position_response is still out (fill fence)
+        # is an open position too
+        fenced = getattr(getattr(client, "strategy", None), "_fill_fence_active", lambda: False)()
+        open_position = (not client.is_position_known(symbol)
+                         or client.get_position(symbol).position != 0 or fenced)
+        if len(signals) == 1 and open_position:
+            client.log.warning(
+                "stop signal with an open position on %s: draining — no new "
+                "quotes, stop-loss/take-profit stay until flat, then exit. "
+                "Send the signal again to stop immediately.", symbol,
+            )
+            start_drain()
+            return
+        if len(signals) > 1:
+            client.log.warning("second stop signal: stopping immediately")
+        asyncio.create_task(cleanup_and_stop())
+
+    def on_drain_signal() -> None:
+        # the supervisor's SIGUSR1 counts as the first stop signal,
+        # so the next SIGINT/SIGTERM stops at once
+        signals.append(1)
+        start_drain()
+
+    on_signal.on_drain_signal = on_drain_signal
+    return on_signal
+
+
+def install_stop_signals(loop, client, symbol, start_drain, cleanup_and_stop) -> None:
+    """SIGUSR1 = drain (the supervisor's stop); SIGINT/SIGTERM as in
+    make_stop_signal_handler. All three share one signal count."""
+    on_stop_signal = make_stop_signal_handler(client, symbol, start_drain, cleanup_and_stop)
+    for sig, fn in ((getattr(signal, "SIGUSR1", None), on_stop_signal.on_drain_signal),
+                    (signal.SIGINT, on_stop_signal), (signal.SIGTERM, on_stop_signal)):
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, fn)
+        except (NotImplementedError, AttributeError):
+            pass
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("qfex-perpetual-maker")
     parser.add_argument(
         "--is-prod",
@@ -335,13 +389,12 @@ async def main() -> None:
     # at once, see PerpetualMarketMakingStrategy's state machine), since
     # leftover orders also block set_user_leverage() on the next run.
     #
-    # IMPORTANT: this does NOT close an open position. If you're holding
-    # one when you Ctrl+C, cancelling its stop-loss/take-profit orders
-    # leaves it with no exit orders resting until you restart or place
-    # one manually. Deliberate — this script doesn't silently flatten
-    # your position on a routine restart. Exit explicitly (e.g. a manual
-    # send_stop_loss/send_market call) before sending SIGINT/SIGTERM if
-    # that's what you want.
+    # With an open position, the first Ctrl+C/SIGTERM does NOT get here:
+    # it drains instead (make_stop_signal_handler), so the position keeps
+    # its stop-loss/take-profit until it is flat. This runs for a flat
+    # bot, after the drain, or on a SECOND signal — that one cancels the
+    # stop-loss/take-profit of a still-open position, leaving it without
+    # exit orders until you restart or place one manually.
     async def _cleanup_and_stop() -> None:
         # BID/ASK and the maker take-profit (TAKE_PROFIT_ALO) are
         # regular ALO orders (cancel_order()); STOP_LOSS/TAKE_PROFIT are
@@ -445,8 +498,10 @@ async def main() -> None:
         client.stop()
 
     # SIGUSR1 = drain: stop quoting, finish any open position, exit once
-    # flat (used by examples/bot_supervisor.py). SIGINT/SIGTERM keep their
-    # old meaning (cancel everything and exit immediately).
+    # flat (used by examples/bot_supervisor.py). SIGINT/SIGTERM: drain too
+    # while a position is open, a second one cancels everything and exits
+    # immediately; flat, they cancel everything and exit at once.
+    # SIGUSR1 counts as the first of these signals.
     drain_tasks: list = []
 
     def _start_drain() -> None:
@@ -456,18 +511,7 @@ async def main() -> None:
             drain_until_flat(client, strat, args.symbol, _cleanup_and_stop)
         ))
 
-    loop = asyncio.get_running_loop()
-    try:
-        loop.add_signal_handler(signal.SIGUSR1, _start_drain)
-    except (NotImplementedError, AttributeError):
-        pass
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(
-                sig, lambda: asyncio.create_task(_cleanup_and_stop())
-            )
-        except NotImplementedError:
-            pass
+    install_stop_signals(asyncio.get_running_loop(), client, args.symbol, _start_drain, _cleanup_and_stop)
 
     # Leverage gate: trading_enabled must only be set AFTER the exchange
     # reports the requested leverage, not just after entering the

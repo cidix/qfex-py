@@ -3956,7 +3956,17 @@ async def drain_until_flat(
             now = time.monotonic()
             if now - last_note >= 60.0:
                 last_note = now
-                log.warning("DRAIN waiting: %s position=%s -- exits still managed", symbol, pos.position)
+                # say what is true — an unknown position is managed by nothing
+                if not client.is_position_known(symbol):
+                    log.warning("DRAIN waiting: %s position UNKNOWN (no complete position_response) -- "
+                                "nothing is placed or cancelled until one arrives; resting native stops "
+                                "stay as they are", symbol)
+                elif fenced:
+                    log.warning("DRAIN waiting: %s a quote fill is not yet in the exchange position "
+                                "(exchange shows %s) -- the bot's stop-loss watches the filled size",
+                                symbol, pos.position)
+                else:
+                    log.warning("DRAIN waiting: %s position=%s -- exits still managed", symbol, pos.position)
             continue
         await strat.drain_cancel_quotes()
         if (strat.bid_order_id is not None or strat.ask_order_id is not None

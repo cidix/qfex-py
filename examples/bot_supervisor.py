@@ -12,7 +12,11 @@ How a switch works:
   3. start the next bot.
 A bot that dies on its own is restarted after RESTART_DELAY_S (at most
 MAX_RESTARTS_PER_HOUR times per hour, then the supervisor stops trying and
-raises a macOS notification).
+raises a macOS notification). A bot that exits with 4 (leverage not confirmed)
+locks the supervisor: no bot starts until the supervisor itself is restarted.
+Its report file logs/leverage_failed.flag also blocks every start while it
+exists, across restarts; only a bot ending with exit 0 deletes it, otherwise it
+is removed by hand after checking.
 
 Run from the repo root (the folder that contains src/ and examples/):
     caffeinate -i .venv/bin/python examples/bot_supervisor.py
@@ -571,7 +575,9 @@ class Supervisor:
         log.info("starting %s: %s", name, " ".join(cmd[1:]))
         # own process group: a Ctrl+C in this terminal reaches only the
         # supervisor, which then drains the bot instead of killing it.
-        self.proc = subprocess.Popen(cmd, start_new_session=True)
+        os.makedirs(os.path.dirname(LEVERAGE_FAILED_FLAG) or ".", exist_ok=True)   # the bot can report
+        env = dict(os.environ, **{LEVERAGE_FAILED_ENV: os.path.abspath(LEVERAGE_FAILED_FLAG)})
+        self.proc = subprocess.Popen(cmd, start_new_session=True, env=env)
         self.name = name
         self.draining = False
 
@@ -758,8 +764,30 @@ class Supervisor:
                     time.sleep(RESTART_DELAY_S)
             self.proc, self.name, self.draining = None, None, False
 
+        flag = os.path.exists(LEVERAGE_FAILED_FLAG)
+        if flag and self.proc and not self.leverage_locked:
+            # the bot reported a leverage failure (it drains, then exits 4)
+            self.leverage_locked = True
+            log.error("%s reports leverage not confirmed — starting no bot until the supervisor "
+                      "is restarted and %s is removed (the bot drains its position, then exits)",
+                      self.name, LEVERAGE_FAILED_FLAG)
+            notify(f"{self.name}: leverage not confirmed by the exchange — no bot starts until the "
+                   f"supervisor is restarted and {LEVERAGE_FAILED_FLAG} is removed. Check the logs.")
+            self.flag_reported = True
+        elif flag and not self.flag_reported:
+            # a report this supervisor did not see arrive — its bot may still drain
+            log.error("%s exists (a bot reported leverage not confirmed) — starting no bot while it "
+                      "exists; check that no bot runs and the exchange, then remove it", LEVERAGE_FAILED_FLAG)
+            notify(f"{LEVERAGE_FAILED_FLAG} exists: a bot reported leverage not confirmed — no bot starts "
+                   "until the file is removed. Check that no bot still runs.")
+            self.flag_reported = True
+        elif not flag:
+            self.flag_reported = False
+
         want = None if self.stopping else desired_bot(local_now())
         want = self.apply_weekly_target(want)
+        if self.leverage_locked or flag:
+            want = None
         if want is not None and want == self.gave_up_on:
             want = None
         elif want != self.gave_up_on:
