@@ -271,7 +271,23 @@ class PerpetualMarketMakingConfig:
     # breaker_resume_healthy_ticks must still elapse before quoting resumes.
     quote_resume_spread: Decimal = Decimal("0.0012")
 
+    # Mark gate (see module docstring item 8 and _update_mark_gate).
+    # Fractions of BBO mid: 0.0003 is 3 bps. Quoting stops above
+    # quote_pause_mark_gap and resumes only below quote_resume_mark_gap.
+    # None disables the gate entirely.
+    quote_pause_mark_gap: Optional[Decimal] = Decimal("0.0003")
+    quote_resume_mark_gap: Decimal = Decimal("0.0002")
+
     def __post_init__(self) -> None:
+        if (
+            self.quote_pause_mark_gap is not None
+            and self.quote_resume_mark_gap >= self.quote_pause_mark_gap
+        ):
+            raise ValueError(
+                "quote_resume_mark_gap (%s) must be below quote_pause_mark_gap "
+                "(%s), otherwise the mark gate has no hysteresis"
+                % (self.quote_resume_mark_gap, self.quote_pause_mark_gap)
+            )
         if (
             self.quote_pause_spread is not None
             and self.quote_resume_spread >= self.quote_pause_spread
@@ -480,6 +496,9 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # Most recent two-sided BBO spread as a fraction of mid, for
         # logging only.
         self._last_spread: Optional[Decimal] = None
+        # Mark-gate state — see _update_mark_gate. Stateful for the
+        # same reason as the spread gate: hysteresis.
+        self._mark_gate_active = False
 
         # Set the first time underlier_price_by_symbol[symbol] is seen
         # non-None (checked in _quote, not cleared afterward) — gates
@@ -769,21 +788,49 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         (added 2026-10-17). cancel_on_disconnect may have removed the
         orders this strategy is tracking, and QFEX sends no cancel notice
         on the new connection. Re-verify each tracked order by cancelling
-        it: CANCELLED, NO_SUCH_ORDER or a rejection all mean it is gone
-        now, so local tracking is cleared and the normal tick logic
-        re-places exchange stops (if a position is open) or fresh quotes
-        (if flat). Only a timeout leaves an order tracked (its state is
-        unknown; re-placing could duplicate it) — the bot's own BBO
-        stop-loss/take-profit keep protecting the position meanwhile.
-        Waits for any running tick to finish first.
+        it: only CANCELLED, CANCELLED_STP, NO_SUCH_ORDER or
+        CANNOT_MODIFY_NO_SUCH_ORDER mean it is gone now, so local
+        tracking is cleared and the normal tick logic re-places exchange
+        stops (if a position is open) or fresh quotes (if flat). Any other
+        answer (a rejection, a ServerError, a timeout) leaves the order
+        tracked (it may still rest; re-placing could duplicate it) — the
+        bot's own BBO stop-loss/take-profit keep protecting the position
+        meanwhile.
+        Runs as the order work (after any running work, and without
+        the tick lock, so the stop-loss check is never skipped meanwhile).
         """
-        async with self._reentrant_lock:
-            await self._reverify_orders_after_reconnect()
+        self._reconnects += 1
+        mine = self._reconnects
+        await self._run_as_work(self._reverify_resting_after_reconnect)
+        # the native stops are re-checked only once the position of the
+        # new session is known — while it is unknown the tick places nothing,
+        # so a cancelled stop would leave the position without protection
+        while mine == self._reconnects and self._stops_rechecked != mine:   # a later reconnect re-checks for itself
+            if not self.client.is_position_known(self.symbol):
+                await self.client.wait_position_known(self.symbol, timeout=1.0)   # woken early by a report
+                continue
+            if mine == self._reconnects:
+                await self._run_as_work(self._reverify_stops_after_reconnect)
 
-    async def _reverify_orders_after_reconnect(self) -> None:
-        log = self.client.log
+    async def _run_as_work(self, fn: Callable[..., Any]) -> None:
+        """Runs fn as the order work once no other work runs, and waits for it
+        (never from a tick)."""
+        while not self._start_work(fn):
+            await self._wait_work()
+        await self._wait_work()
+
+    async def _reverify_resting_after_reconnect(self) -> None:
         if self.bid_order_id is not None or self.ask_order_id is not None:
             await self._cancel_quotes_if_any()     # NO_SUCH_ORDER clears tracking too
+        # maker-exit case F (see _manage_tp_alo): the exit ALO is re-checked like a quote; the next tick
+        # places it again if the position is still open.
+        await self._cancel_tp_alo_if_any()
+
+    async def _reverify_stops_after_reconnect(self) -> None:
+        log = self.client.log
+        if not self.client.is_position_known(self.symbol):
+            return   # unknown again meanwhile — waits for the next complete position_response
+        self._stops_rechecked = self._reconnects
         cleared = False
         for label, id_attr, price_attr in (
             ("STOP_LOSS", "stop_loss_order_id", "stop_loss_trigger_price"),
@@ -1427,6 +1474,70 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         elif spread < self.cfg.quote_resume_spread:
             self._spread_gate_active = False
             self._spread_bad_ticks = 0
+
+    MARK_GATE_MAX_AGE_S = 10.0
+
+    def _update_mark_gate(self, bbo: BBO) -> None:
+        """
+        Updates the mark gate from this two-sided tick. No-op when
+        cfg.quote_pause_mark_gap is None (gate disabled).
+
+          gap = |mark_price - BBO mid| / mid, a fraction like the config
+          fields. Without a usable mark_price (none in this market-data
+          session yet, older than MARK_GATE_MAX_AGE_S, or the latest one
+          unreadable — client.fresh_mark_price) the gap is UNKNOWN, which
+          closes the gate: a missing value is never 0 and never a release.
+
+          - gate open: closes when the gap is unknown or above
+            quote_pause_mark_gap.
+          - gate closed: opens the first tick the gap is known and below
+            quote_resume_mark_gap (a gap between the two keeps it closed).
+
+        Same shape as the spread gate, with two differences: it acts
+        directly in _tick's flat branch instead of going through
+        _update_pause_state (so no healthy-tick countdown after it opens —
+        the hysteresis already stops flapping), and it logs exactly one
+        INFO line per entry and per exit, never one per tick.
+
+        Quote-only: _tick consults it in the flat branch alone, so an open
+        position keeps its stop-loss, take-profit, BBO close and drain
+        exactly as without the gate. It is updated on every two-sided tick,
+        also while a position is open, so it is current when the strategy
+        goes flat.
+        """
+        pause = self.cfg.quote_pause_mark_gap
+        if pause is None:
+            return
+        assert bbo.bid_px is not None and bbo.ask_px is not None
+        mid = (bbo.bid_px + bbo.ask_px) / 2
+        mark = self.client.fresh_mark_price(self.symbol, self.MARK_GATE_MAX_AGE_S)
+        gap = None if mark is None or mid <= 0 else abs(mark - mid) / mid
+        bps = lambda x: float(x) * 10000
+
+        if not self._mark_gate_active:
+            if gap is None:
+                self._mark_gate_active = True
+                self.client.log.info(
+                    "MARK GATE closed for %s: gap unknown (no usable mark_price within "
+                    "%.0f s) — no new quotes, resting quotes cancelled; opens once the "
+                    "gap is below %.1f bps",
+                    self.symbol, self.MARK_GATE_MAX_AGE_S, bps(self.cfg.quote_resume_mark_gap),
+                )
+            elif gap > pause:
+                self._mark_gate_active = True
+                self.client.log.info(
+                    "MARK GATE closed for %s: mark_price=%s vs BBO mid=%s, gap %.1f bps > "
+                    "%.1f bps — no new quotes, resting quotes cancelled; opens once the "
+                    "gap is below %.1f bps",
+                    self.symbol, mark, mid, bps(gap), bps(pause), bps(self.cfg.quote_resume_mark_gap),
+                )
+        elif gap is not None and gap < self.cfg.quote_resume_mark_gap:
+            self._mark_gate_active = False
+            self.client.log.info(
+                "MARK GATE open for %s: mark_price=%s vs BBO mid=%s, gap %.1f bps < %.1f bps "
+                "— quoting again",
+                self.symbol, mark, mid, bps(gap), bps(self.cfg.quote_resume_mark_gap),
+            )
 
     def _active_breaker_reason(self) -> Optional[str]:
         """

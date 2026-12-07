@@ -166,6 +166,25 @@ async def main() -> None:
         "still elapse before quoting resumes.",
     )
     parser.add_argument(
+        "--quote-pause-mark-gap",
+        type=optional_decimal_arg,
+        default=Decimal("0.0003"),
+        help="no new quotes, and resting quotes cancelled, while the distance "
+        "between mark_price and the BBO mid, as a fraction of the mid, is "
+        "above this (default %(default)s = 3 bps) or while no mark_price "
+        "newer than 10 s is known. Pass 'none' to disable the mark gate. An "
+        "open position is never affected. See "
+        "PerpetualMarketMakingStrategy._update_mark_gate.",
+    )
+    parser.add_argument(
+        "--quote-resume-mark-gap",
+        type=decimal_arg,
+        default=Decimal("0.0002"),
+        help="the mark gate opens again once that distance is strictly below "
+        "this (default %(default)s = 2 bps). Must be below "
+        "--quote-pause-mark-gap.",
+    )
+    parser.add_argument(
         "--leverage",
         type=int,
         default=5,
@@ -199,6 +218,35 @@ async def main() -> None:
         "otherwise makes it easy to mix up which lines belong to which "
         "run.",
     )
+    return parser
+
+
+def strategy_config_from_args(args: argparse.Namespace) -> PerpetualMarketMakingConfig:
+    """The strategy config for parsed arguments. Raises ValueError if a resume
+    threshold is not below its pause threshold (__post_init__)."""
+    return PerpetualMarketMakingConfig(
+        order_amount=args.order_amount,
+        bid_spread=args.bid_spread,
+        ask_spread=args.ask_spread,
+        mid_price_underlier_weight=args.underlier_weight,
+        order_refresh_tolerance=args.order_refresh_tolerance,
+        price_ceiling=args.price_ceiling,
+        price_floor=args.price_floor,
+        stop_loss_spread=args.stop_loss_spread,
+        take_profit_spread=args.take_profit_spread,
+        take_profit_maker=args.take_profit_maker,
+        exit_join_best=args.exit_join_best,
+        bbo_stop_loss_confirm_streak=args.bbo_stop_loss_confirm_streak,
+        quote_pause_spread=args.quote_pause_spread,
+        quote_pause_spread_bad_ticks=args.quote_pause_spread_bad_ticks,
+        quote_resume_spread=args.quote_resume_spread,
+        quote_pause_mark_gap=args.quote_pause_mark_gap,
+        quote_resume_mark_gap=args.quote_resume_mark_gap,
+    )
+
+
+async def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
 
     # 0 (or negative) would make the gate trip on every tick, since
@@ -236,25 +284,11 @@ async def main() -> None:
         secret_key=secret_key,
     )
 
-    # PerpetualMarketMakingConfig.__post_init__ raises ValueError if
-    # quote_resume_spread >= quote_pause_spread; surface that as a normal
-    # usage error rather than a traceback.
+    # PerpetualMarketMakingConfig.__post_init__ raises ValueError if a
+    # resume threshold is not below its pause threshold (spread gate, mark
+    # gate); surface that as a normal usage error rather than a traceback.
     try:
-        strategy_cfg = PerpetualMarketMakingConfig(
-            order_amount=args.order_amount,
-            bid_spread=args.bid_spread,
-            ask_spread=args.ask_spread,
-            mid_price_underlier_weight=args.underlier_weight,
-            order_refresh_tolerance=args.order_refresh_tolerance,
-            price_ceiling=args.price_ceiling,
-            price_floor=args.price_floor,
-            stop_loss_spread=args.stop_loss_spread,
-            take_profit_spread=args.take_profit_spread,
-            bbo_stop_loss_confirm_streak=args.bbo_stop_loss_confirm_streak,
-            quote_pause_spread=args.quote_pause_spread,
-            quote_pause_spread_bad_ticks=args.quote_pause_spread_bad_ticks,
-            quote_resume_spread=args.quote_resume_spread,
-        )
+        strategy_cfg = strategy_config_from_args(args)
     except ValueError as e:
         parser.error(str(e))
 

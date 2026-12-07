@@ -355,6 +355,9 @@ def _redact_for_log(msg: Any) -> Any:
     return msg
 
 
+MDS_STALE_IN_ROW_RESYNC = 3   # see _sequence_check
+
+
 class _QFEXBaseClient:
     """
     Shared connection/reconnect/auth/state machinery for QFEX websocket
@@ -392,6 +395,10 @@ class _QFEXBaseClient:
         # channel — not derived from bbo_by_symbol, and what
         # STOP_LOSS/TAKE_PROFIT orders actually trigger against.
         self.mark_price_by_symbol: Dict[str, Decimal] = {}
+        # time.monotonic() of the last READABLE mark_price per symbol in
+        # the current market-data session — see fresh_mark_price(). Emptied
+        # when the session ends; an unreadable mark_price removes the entry.
+        self._mark_price_at: Dict[str, float] = {}
         # Underlier (index) price per symbol, from the dedicated MDS
         # "underlier" channel — a different feed from mark_price (which is
         # itself derived partly from underlier — see QFEX's mark price
@@ -460,6 +467,7 @@ class _QFEXBaseClient:
 
         # Sequence tracking for MDS feeds
         self._mds_seq_last: Dict[Tuple[str, str], int] = {}  # (channel, symbol) -> seq
+        self._mds_stale_in_row: Dict[Tuple[str, str], int] = {}  # dropped in a row
 
         # Trade WS order tracking
         # QFEX OrderStatus docs: FILLED can be partial, so we compute deltas using quantity_remaining.
@@ -854,6 +862,16 @@ class _QFEXBaseClient:
             "available_balance": self.balance.available_balance,
         }
 
+    def fresh_mark_price(self, symbol: str, max_age_s: float) -> Optional[Decimal]:
+        """The mark price of `symbol` if the current market-data session
+        delivered it, the latest mark_price message for the symbol was
+        readable and it is at most `max_age_s` old; otherwise None (unknown —
+        never 0, never the older value)."""
+        at = self._mark_price_at.get(symbol)
+        if at is None or time.monotonic() - at > max_age_s:
+            return None
+        return self.mark_price_by_symbol.get(symbol)
+
     def is_mark_price_broken(self, symbol: str) -> bool:
         """
         True if mark_price_by_symbol[symbol] has deviated from BBO
@@ -942,7 +960,7 @@ class _QFEXBaseClient:
         _rest_url().
 
         Raises asyncio.TimeoutError on timeout, ValueError if `symbol`
-        isn't in the response, or the underlying urllib error for
+        isn't in the response or a value is unusable, or the underlying urllib error for
         connection/HTTP failures.
         """
         if timeout is None:
@@ -972,15 +990,17 @@ class _QFEXBaseClient:
                 f"entries) — check the symbol is correct"
             )
 
-        refdata = SymbolRefdata(
-            symbol=symbol,
-            tick_size=Decimal(str(match["tick_size"])),
-            lot_size=Decimal(str(match["lot_size"])),
-            min_price=Decimal(str(match["min_price"])),
-            max_price=Decimal(str(match["max_price"])),
-            min_quantity=Decimal(str(match["min_quantity"])),
-            max_quantity=Decimal(str(match["max_quantity"])),
-        )
+        # every value finite; sizes and bounds > 0 (min_price >= 0) —
+        # an unusable value refuses the refdata, never stored as a number
+        values = {}
+        for field in ("tick_size", "lot_size", "min_price", "max_price", "min_quantity", "max_quantity"):
+            d = _finite_decimal(match.get(field))
+            if d is None or d < 0 or (d == 0 and field != "min_price"):
+                raise ValueError(
+                    f"QFEX /refdata for {symbol!r} has no usable {field}: {match.get(field)!r}"
+                )
+            values[field] = d
+        refdata = SymbolRefdata(symbol=symbol, **values)
         self.refdata_by_symbol[symbol] = refdata
         self.log.info(
             "refdata fetched: %s tick_size=%s lot_size=%s",
@@ -1510,9 +1530,16 @@ class _QFEXBaseClient:
             max_queue=self.cfg.mds_max_queue,
         ) as ws:
             self._mds_ws = ws
+            # sequence numbers start anew with every session — the first
+            # message after a reconnect is not "out of order" against the old one
+            self._mds_seq_last.clear()
+            self._mds_stale_in_row.clear()
             await self._mds_subscribe(ws)
-            async for raw in ws:
-                await self._handle_mds_message(raw)
+            try:
+                async for raw in ws:
+                    await self._handle_mds_message(raw)
+            finally:
+                self._mark_price_at.clear()   # the next session must deliver its own
 
     async def _mds_subscribe(self, ws: ClientConnection) -> None:
         # Subscribe to BBO, public trades, mark price, and underlier for
@@ -1588,13 +1615,24 @@ class _QFEXBaseClient:
                 self._bbo_dispatch_tasks.pop(symbol, None)
 
     async def _handle_mds_message(self, raw: str | bytes) -> None:
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        msg = json.loads(raw)
+        # an unreadable message is dropped on its own; the feed goes on
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            msg = json.loads(raw)
+        except (UnicodeDecodeError, ValueError):
+            self.log.warning("unreadable MDS message dropped: %.200r", raw)
+            return
+        if not isinstance(msg, dict):
+            self.log.warning("MDS message is not an object, dropped: %.200r", raw)
+            return
         mtype = msg.get("type")
         if mtype == "bbo":
             b = self._parse_bbo(msg)
-            self._sequence_check("bbo", b.symbol, b.sequence)
+            if b is None:
+                return
+            if not self._sequence_check("bbo", b.symbol, b.sequence):
+                return   # a stale BBO never replaces a newer one
             self.bbo_by_symbol[b.symbol] = b
             self._update_mark_price_deviation_streak(b)
             self._update_underlier_price_deviation_streak(b)
@@ -1623,6 +1661,11 @@ class _QFEXBaseClient:
             price = self._parse_mark_price(msg)
             if isinstance(symbol, str) and price is not None:
                 self.mark_price_by_symbol[symbol] = price
+                self._mark_price_at[symbol] = time.monotonic()
+            elif isinstance(symbol, str):
+                # the last good price stays stored, but it no
+                # longer counts as a fresh reading
+                self._mark_price_at.pop(symbol, None)
         elif mtype == "underlier":
             # Same shape/no-sequence/no-callback situation as mark_price
             # above — see that branch's comment, and
@@ -1639,40 +1682,73 @@ class _QFEXBaseClient:
         else:
             return
 
-    def _sequence_check(self, channel: str, symbol: str, seq: Optional[int]) -> None:
+    def _sequence_check(self, channel: str, symbol: str, seq: Optional[int]) -> bool:
+        """False for a message older than the last one of this session
+        (smaller sequence number): it is stale and must not replace newer
+        data. The last number then stays; sequence numbers start anew with
+        every session."""
         if seq is None:
-            return
+            return True
         key = (channel, symbol)
         last = self._mds_seq_last.get(key)
         if last is not None and seq <= last:
             self.log.warning(
-                "mds out-of-order: channel=%s symbol=%s last=%s now=%s",
+                "mds out-of-order: channel=%s symbol=%s last=%s now=%s%s",
                 channel,
                 symbol,
                 last,
                 seq,
+                " — older than the last one, dropped" if seq < last else "",
             )
+            if seq < last:
+                # three in a row is no stale message but a stuck count
+                # (one outlier upwards, or a count started anew): the session
+                # is rebuilt (its numbers start anew) instead of dropping on
+                n = self._mds_stale_in_row.get(key, 0) + 1
+                self._mds_stale_in_row[key] = n
+                if n >= MDS_STALE_IN_ROW_RESYNC:
+                    raise RuntimeError(
+                        "mds: %d %s messages for %s in a row older than %s — rebuilding the "
+                        "market-data session" % (n, channel, symbol, last))
+                return False
+        self._mds_stale_in_row.pop(key, None)
         self._mds_seq_last[key] = seq
+        return True
 
-    def _parse_bbo(self, msg: Dict[str, Any]) -> BBO:
-        symbol = msg["symbol"]
-        bid = msg.get("bid") or []
-        ask = msg.get("ask") or []
-        bid_px, bid_qty = (None, None)
-        ask_px, ask_qty = (None, None)
-        if bid and isinstance(bid, list) and len(bid[0]) >= 2:
-            bid_px = Decimal(str(bid[0][0]))
-            bid_qty = Decimal(str(bid[0][1]))
-        if ask and isinstance(ask, list) and len(ask[0]) >= 2:
-            ask_px = Decimal(str(ask[0][0]))
-            ask_qty = Decimal(str(ask[0][1]))
+    def _parse_bbo(self, msg: Dict[str, Any]) -> Optional[BBO]:
+        """BBO of a bbo message, or None (logged, message dropped) if the
+        symbol, sequence or a present side is malformed. An empty or missing
+        side is a legitimate one-sided book (None price/qty)."""
+        symbol = msg.get("symbol")
+        seq = msg.get("sequence")
+        if not isinstance(symbol, str) or not symbol or (
+            seq is not None and (not isinstance(seq, int) or isinstance(seq, bool))
+        ):
+            self.log.warning("malformed bbo dropped (symbol/sequence): %.300r", msg)
+            return None
+        sides = []
+        for key in ("bid", "ask"):
+            levels = msg.get(key)
+            if levels is None or levels == []:
+                sides.append((None, None))
+                continue
+            level = levels[0] if isinstance(levels, (list, tuple)) else None
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                self.log.warning("malformed bbo %s side dropped: %.300r", key, msg)
+                return None
+            px, qty = _finite_decimal(level[0]), _finite_decimal(level[1])
+            if px is None or px <= 0 or qty is None or qty < 0:
+                self.log.warning("invalid bbo %s price/qty dropped: %.300r", key, msg)
+                return None
+            sides.append((px, qty))
+        (bid_px, bid_qty), (ask_px, ask_qty) = sides
         return BBO(
             symbol=symbol,
             bid_px=bid_px,
             bid_qty=bid_qty,
             ask_px=ask_px,
             ask_qty=ask_qty,
-            sequence=msg.get("sequence"),
+            sequence=seq,
             ts=msg.get("time"),
         )
 
@@ -1680,16 +1756,17 @@ class _QFEXBaseClient:
         """
         Extracts the price from a mark_price MDS message
         ({"type": "mark_price", "symbol": ..., "price": "437.45", "time":
-        ...}, per docs.qfex.com/websocket/mds). Returns None if "price" is
-        missing rather than raising — mirrors this codebase's general
-        preference (see _parse_bbo above, and _update_balance/_update_
-        position) for defensively defaulting/skipping on an unexpected
-        shape over crashing the MDS read loop on one bad message.
+        ...}, per docs.qfex.com/websocket/mds). Returns None (logged; the
+        caller keeps the last good price) if "price" is missing, not a
+        number, NaN, infinite, zero or negative rather than raising
+        or storing it — one bad message must not crash the MDS read loop
+        or become a price.
         """
-        price = msg.get("price")
-        if price is None:
+        price = _finite_decimal(msg.get("price"))
+        if price is None or price <= 0:
+            self.log.warning("%s message without a usable price dropped: %.200r", msg.get("type"), msg)
             return None
-        return Decimal(str(price))
+        return price
 
     def _update_mark_price_deviation_streak(self, bbo: BBO) -> None:
         """
