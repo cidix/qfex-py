@@ -523,6 +523,22 @@ def notify(msg: str) -> None:
         pass
 
 
+# exit code of perpetual_maker.py when the leverage is not confirmed
+# (qfex2.cli_helpers.LEVERAGE_NOT_CONFIRMED_RC; kept here so this script
+# needs no qfex2 import)
+LEVERAGE_NOT_CONFIRMED_RC = 4
+# exit code of perpetual_maker.py when a counter position could not be closed
+# (qfex2.perpetual_market_making.COUNTER_POSITION_RC); a restart would manage it
+# like a normal position, so it locks the supervisor the same way
+COUNTER_POSITION_RC = 5
+# perpetual_maker.py creates this file (path in the environment variable)
+# the moment the leverage is not confirmed — it may then drain an open position
+# for a long time before exit 4; the supervisor locks at once. Only a bot
+# ending with exit 0 deletes it; while it exists no supervisor starts a bot
+LEVERAGE_FAILED_ENV = "QFEX_LEVERAGE_FAILED_FILE"
+LEVERAGE_FAILED_FLAG = "logs/leverage_failed.flag"
+
+
 class Supervisor:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
@@ -532,6 +548,10 @@ class Supervisor:
         self.stopping = False
         self.restarts: list[float] = []
         self.gave_up_on: str | None = None
+        # set by exit 4 (leverage not confirmed); lifted only by
+        # restarting the supervisor, never by the schedule or a pause
+        self.leverage_locked = False
+        self.flag_reported = False   # one notification per appearance of the report file
         self.mode = "normal"  # weekly target: normal / boost / capped
         self.mode_since = 0.0
         self.taker_done = 0.0

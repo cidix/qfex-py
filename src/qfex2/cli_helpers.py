@@ -78,22 +78,43 @@ def resolve_credentials(
     return public_key, secret_key
 
 
+# Process exit code of the example scripts when run_leverage_gate refuses
+#; examples/bot_supervisor.py does not restart a bot that exits with it.
+LEVERAGE_NOT_CONFIRMED_RC = 4
+
+
+def _leverage_reported(client: _QFEXBaseClient, symbol: str, leverage: int) -> bool:
+    return (client.is_position_known(symbol)
+            and client.get_position(symbol).leverage == Decimal(leverage))
+
+
+async def _queried_leverage(client: _QFEXBaseClient, symbol: str, timeout: float) -> Optional[Decimal]:
+    """The leverage a get_user_leverage query reports for `symbol`; None
+    (unknown, never 0) without an answer, for a symbol the answer does not
+    list and for a leverage that is not a finite number."""
+    try:
+        reported = await asyncio.wait_for(client.get_user_leverage(), timeout)
+    except (asyncio.TimeoutError, RuntimeError) as e:
+        client.log.warning("get_user_leverage for %s gave no answer (%s)", symbol, type(e).__name__)
+        return None
+    return reported.get(symbol)
+
+
 async def run_leverage_gate(
     client: _QFEXBaseClient,
     symbol: str,
     leverage: int,
     trading_enabled: asyncio.Event,
     connect_timeout_s: float,
-) -> None:
+) -> bool:
     """
     Waits for the trade session to be ready, then sets `leverage` for
-    `symbol` — skipping the change (with a warning) if you already have
-    an open position or resting orders on that symbol, since QFEX rejects
-    leverage changes in that state with a generic, unhelpful error. Sets
-    `trading_enabled` once this resolves one way or another (success,
-    skip, timeout, or rejection) — never before, since the MDS feed
-    starts delivering callbacks the moment the client's connection
-    context is entered, which can race any setup still running here.
+    `symbol` — skipping the change if you already have an open position or
+    resting orders on that symbol, since QFEX rejects leverage changes in
+    that state with a generic, unhelpful error. Never sets
+    `trading_enabled` before this resolves, since the MDS feed starts
+    delivering callbacks the moment the client's connection context is
+    entered, which can race any setup still running here.
 
     Call this from inside `async with client:`, after
     `await client.wait_trade_ready(...)` — this function does NOT call
@@ -101,11 +122,18 @@ async def run_leverage_gate(
     first (e.g. perpetual_maker.py's fetch_refdata) need that ordering
     control.
 
-    Continues (does not raise) on a set_user_leverage timeout or
-    QFEXTradeError rejection — logs and proceeds trading at whatever
-    leverage is already set on the account, rather than aborting the
-    script over a leverage-set failure. For different behavior (e.g.
-    refuse to trade), don't call this — write your own gate.
+    Returns True and sets `trading_enabled` only once the exchange reports
+    `leverage` for `symbol`: by a get_user_leverage query before any
+    change (then set_user_leverage is not sent at all), or after the ack by
+    a position_response or a user_leverage_response (a symbol that
+    never had a position gets no position_response). Returns False and
+    leaves `trading_enabled` unset on a set_user_leverage timeout or
+    rejection, a skipped change while the account sits at a different
+    leverage, or no such report within `connect_timeout_s` after the ack
+    (symbol missing from the answer, leverage not a finite number, or a
+    different leverage).
+    The caller decides what to do then (the examples exit with
+    LEVERAGE_NOT_CONFIRMED_RC).
     """
     position_known = await client.wait_position_known(symbol, timeout=connect_timeout_s)
     if not position_known:
@@ -117,41 +145,89 @@ async def run_leverage_gate(
             symbol,
             connect_timeout_s,
         )
-        skip_leverage = False
     else:
         pos = client.get_position(symbol)
-        skip_leverage = pos.position != 0 or pos.open_orders != 0
-        if skip_leverage:
-            client.log.warning(
-                "skipping set_user_leverage for %s: existing "
-                "position=%s open_orders=%s (QFEX rejects leverage "
-                "changes while either is non-zero) — trading will "
-                "proceed using whatever leverage is already set on "
-                "the account, NOT --leverage=%s",
+        # open_orders or leverage missing from the position_response: unknown,
+        # never 0 — no change is sent (orders may rest), the query decides
+        orders_unknown = pos.open_orders is None
+        if pos.position != 0 or orders_unknown or pos.open_orders != 0:
+            if _leverage_reported(client, symbol, leverage):
+                client.log.info(
+                    "leverage for %s already %sx (open position/orders, "
+                    "no change sent)", symbol, leverage,
+                )
+                trading_enabled.set()
+                return True
+            if (orders_unknown or pos.leverage is None) and await _queried_leverage(
+                    client, symbol, connect_timeout_s) == Decimal(leverage):
+                client.log.info(
+                    "leverage for %s already %sx (get_user_leverage; position_response "
+                    "without open_orders/leverage, no change sent)", symbol, leverage,
+                )
+                trading_enabled.set()
+                return True
+            client.log.error(
+                "cannot set leverage for %s: existing position=%s "
+                "open_orders=%s (QFEX rejects leverage changes while "
+                "either is non-zero) and the account reports leverage=%s, "
+                "NOT --leverage=%s — not trading",
                 symbol,
                 pos.position,
                 pos.open_orders,
+                pos.leverage,
                 leverage,
             )
+            return False
 
-    if not skip_leverage:
-        try:
-            await client.set_user_leverage(symbol, leverage)
-            client.log.info("leverage set: %s -> %sx", symbol, leverage)
-        except asyncio.TimeoutError:
-            client.log.error(
-                "set_user_leverage timed out for %s — continuing anyway; "
-                "verify your account's leverage manually before trading",
-                symbol,
-            )
-        except QFEXTradeError as e:
-            client.log.error(
-                "set_user_leverage rejected for %s: %s (error_code=%s) "
-                "— continuing anyway with whatever leverage is already "
-                "set; verify manually before trading",
-                symbol,
-                e,
-                e.err.get("error_code"),
-            )
+    if await _queried_leverage(client, symbol, connect_timeout_s) == Decimal(leverage):
+        client.log.info("leverage for %s already %sx (get_user_leverage, no change sent)", symbol, leverage)
+        trading_enabled.set()
+        return True
 
+    try:
+        await client.set_user_leverage(symbol, leverage)
+    except asyncio.TimeoutError:
+        client.log.error(
+            "set_user_leverage timed out for %s — not trading; "
+            "verify your account's leverage manually",
+            symbol,
+        )
+        return False
+    except QFEXTradeError as e:
+        client.log.error(
+            "set_user_leverage rejected for %s: %s (error_code=%s) "
+            "— not trading",
+            symbol,
+            e,
+            e.err.get("error_code"),
+        )
+        return False
+
+    # The ack alone does not say which leverage is in force; wait for a
+    # position_response or a user_leverage_response that reports it.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + connect_timeout_s
+    queried: Optional[Decimal] = None
+    next_query = loop.time()
+    while not _leverage_reported(client, symbol, leverage):
+        left = deadline - loop.time()
+        if left <= 0:
+            client.log.error(
+                "set_user_leverage acked for %s, but neither a position_response "
+                "nor a user_leverage_response reported %sx within %ss (last "
+                "reported: position_response %s, user_leverage_response %s) — not trading",
+                symbol, leverage, connect_timeout_s,
+                client.get_position(symbol).leverage if client.is_position_known(symbol) else "unknown",
+                "unknown" if queried is None else queried,
+            )
+            return False
+        if loop.time() >= next_query:
+            # a position_response arriving while this waits is seen by the loop condition
+            queried = await _queried_leverage(client, symbol, left)
+            if queried == Decimal(leverage):
+                break
+            next_query = loop.time() + 1.0   # ask again once a second, not more
+        await asyncio.sleep(min(0.05, max(left, 0)))
+    client.log.info("leverage set: %s -> %sx", symbol, leverage)
     trading_enabled.set()
+    return True

@@ -14,6 +14,7 @@ from qfex2 import (
     resolve_credentials,
     run_leverage_gate,
     setup_logging,
+    LEVERAGE_NOT_CONFIRMED_RC,
 )
 from qfex2.perpetual_market_making import (
     PerpetualMarketMakingConfig,
@@ -415,8 +416,8 @@ async def main() -> None:
         except NotImplementedError:
             pass
 
-    # Leverage gate: trading_enabled must only be set AFTER
-    # set_user_leverage() has resolved, not just after entering the
+    # Leverage gate: trading_enabled must only be set AFTER the exchange
+    # reports the requested leverage, not just after entering the
     # client's context — the MDS feed starts delivering callbacks
     # immediately on connect, which can race any setup still running here.
     async with client:
@@ -441,15 +442,32 @@ async def main() -> None:
             client.stop()
             return
 
-        await run_leverage_gate(
+        leverage_ok = await run_leverage_gate(
             client,
             args.symbol,
             args.leverage,
             strat.trading_enabled,
             connect_timeout_s=cfg.connect_timeout_s,
         )
+        if not leverage_ok:
+            # leverage not confirmed — no new quotes. An open position
+            # keeps its exits (drain), then the bot exits non-zero so the
+            # supervisor does not restart it.
+            client.log.critical(
+                "leverage for %s not confirmed — not quoting; draining and "
+                "exiting with code %s", args.symbol, LEVERAGE_NOT_CONFIRMED_RC,
+            )
+            flag = os.environ.get("QFEX_LEVERAGE_FAILED_FILE")   # the supervisor locks at once
+            if flag:
+                try:
+                    open(flag, "w").close()
+                except OSError:
+                    client.log.exception("could not write the leverage-failure report %s", flag)
+            strat.draining = True
+            strat.trading_enabled.set()
+            _start_drain()
         await client.wait_stopped()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

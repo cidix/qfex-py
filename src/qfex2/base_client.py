@@ -597,6 +597,9 @@ class _QFEXBaseClient:
         # that makes serialization a reasonable real-world fit anyway.
         self._leverage_lock = asyncio.Lock()
         self._leverage_fut: Optional[asyncio.Future] = None
+        # (symbol, leverage) of the pending call — an ack/err resolves it
+        # only if its echoed params match
+        self._leverage_pending: Optional[Tuple[str, int]] = None
 
         # Outbound trade messages go through a single writer task
         self._trade_out_q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(
@@ -987,6 +990,17 @@ class _QFEXBaseClient:
         )
         return refdata
 
+    def _leverage_ack_matches(self, incoming: Any) -> bool:
+        """True if a set_user_leverage ack/err (its incoming_message) is for
+        the pending call — same symbol and leverage — and that call still waits."""
+        fut, pending = self._leverage_fut, self._leverage_pending
+        if fut is None or fut.done() or pending is None or not isinstance(incoming, dict):
+            return False
+        params = incoming.get("params")
+        if not isinstance(params, dict) or params.get("symbol") != pending[0]:
+            return False
+        return _finite_decimal(params.get("leverage")) == Decimal(pending[1])
+
     async def set_user_leverage(self, symbol: str, leverage: int) -> Dict[str, Any]:
         """
         Sets the leverage for `symbol`. `leverage` must be an integer —
@@ -1018,6 +1032,7 @@ class _QFEXBaseClient:
         async with self._leverage_lock:
             fut: asyncio.Future = asyncio.get_running_loop().create_future()
             self._leverage_fut = fut
+            self._leverage_pending = (symbol, leverage)
 
             msg = {
                 "type": "set_user_leverage",
@@ -1034,6 +1049,83 @@ class _QFEXBaseClient:
                 return result
             finally:
                 self._leverage_fut = None
+                self._leverage_pending = None
+
+    async def get_user_leverage(self) -> Dict[str, Optional[Decimal]]:
+        """
+        Asks QFEX which leverage is in force (read-only) and returns
+        {symbol: leverage} from the user_leverage_response. A leverage that is
+        missing or not a finite number is None (unknown), never 0; a symbol
+        the answer does not list is absent.
+
+        The answer carries no request id (observed live: only the list of
+        symbols), so answers are matched to queries in send order. Raises
+        asyncio.TimeoutError if none arrives within order_update_timeout_s;
+        that query's answer, if it still comes, is then consumed and never
+        confirms a later query.
+        """
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._user_leverage_waiters.append(fut)
+        try:
+            await self._enqueue_trade({"type": "get_user_leverage", "params": {"limit": 1000, "offset": 0}})
+        except BaseException:
+            self._user_leverage_waiters.remove(fut)   # never sent: no answer will come for it
+            raise
+        return await asyncio.wait_for(fut, timeout=self.cfg.order_update_timeout_s)
+
+    async def get_user_orders(self) -> Optional[list]:
+        """The open orders (read-only get_user_orders) as a list of dicts,
+        or None if the answer cannot be read completely (not an object, no
+        order list, an entry without an order_id, or an err envelope) —
+        unknown, never "no orders". Answers carry no request id and are matched
+        in send order, like get_user_leverage. Raises asyncio.TimeoutError
+        without an answer within order_update_timeout_s."""
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._user_orders_waiters.append(fut)
+        try:
+            await self._enqueue_trade({"type": "get_user_orders", "params": {"limit": 1000, "offset": 0}})
+        except BaseException:
+            self._user_orders_waiters.remove(fut)
+            raise
+        return await asyncio.wait_for(fut, timeout=self.cfg.order_update_timeout_s)
+
+    def _answer_user_orders(self, orders: Optional[list]) -> None:
+        if not self._user_orders_waiters:
+            self.log.warning("all_orders_response without a pending query — dropped")
+            return
+        fut = self._user_orders_waiters.popleft()
+        if not fut.done():
+            fut.set_result(orders)
+
+    def _handle_all_orders(self, body: Any) -> None:
+        listed = body.get("orders") if isinstance(body, dict) else None
+        if not isinstance(listed, list) or not all(
+                isinstance(o, dict) and isinstance(o.get("order_id"), str) and o.get("order_id") for o in listed):
+            self.log.warning("all_orders_response not completely readable — read as unknown")
+            listed = None
+        self._answer_user_orders(listed)
+
+    def _handle_user_leverage(self, items: Any) -> None:
+        # observed live: a list, one entry per symbol, leverage as a string.
+        # Anything else is unreadable: it still answers the oldest query, as
+        # "nothing reported" (unknown), so later answers stay matched.
+        if isinstance(items, list):
+            reported = {
+                item["symbol"]: _finite_decimal(item.get("leverage"))   # None = unknown, never 0
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("symbol"), str)
+            }
+        else:
+            self.log.warning("user_leverage_response is not a list — read as nothing reported")
+            reported = {}
+        if not self._user_leverage_waiters:
+            self.log.warning("user_leverage_response without a pending query — dropped")
+            return
+        fut = self._user_leverage_waiters.popleft()
+        if fut.done():
+            self.log.warning("user_leverage_response for a query that already timed out — dropped")
+            return
+        fut.set_result(reported)
 
     # ---------- Order placement scaffolding (used by QFEXTraderClient's order-entry methods) ----------
 
@@ -1913,13 +2005,14 @@ class _QFEXBaseClient:
                 return
             incoming_type = incoming.get("type")
             if incoming_type == "set_user_leverage":
-                if self._leverage_fut is not None and not self._leverage_fut.done():
+                if self._leverage_ack_matches(incoming):
                     self._leverage_fut.set_result(msg)
                 else:
                     self.log.warning(
                         "received set_user_leverage ack with no pending "
-                        "call: %s",
-                        msg,
+                        "call for its symbol/leverage (pending: %s): %s",
+                        self._leverage_pending,
+                        _redact_for_log(msg),
                     )
                 return
             if incoming_type == "cancel_on_disconnect":
@@ -2108,9 +2201,19 @@ class _QFEXBaseClient:
                     order_id, {"order_id": order_id, "status": code, "symbol": params.get("symbol")})
                 resolved = True
         elif incoming_type == "set_user_leverage":
-            if self._leverage_fut is not None and not self._leverage_fut.done():
+            if self._leverage_ack_matches(incoming):
                 self._leverage_fut.set_result({"error": err})
                 resolved = True
+        elif incoming_type == "get_user_orders" and self._user_orders_waiters:
+            self._answer_user_orders(None)   # the oldest query, unknown
+            resolved = True
+        elif incoming_type == "get_user_leverage" and self._user_leverage_waiters:
+            # answers the oldest query (no request id, like the answer
+            # itself) — that query ends as nothing reported, not confirmed
+            fut = self._user_leverage_waiters.popleft()
+            if not fut.done():
+                fut.set_result({})
+            resolved = True
 
         if not resolved:
             self.log.debug(
